@@ -15,7 +15,7 @@ This document records the source, version, and license of third-party assets and
 | **shakmaty** | `0.30` | [niklasf/shakmaty](https://github.com/niklasf/shakmaty) | **GPL-3.0-or-later** | `server/Cargo.toml` |
 
 > [!NOTE]
-> **ChesKit:** Chess Park's Game Review UI and analysis logic are a **clean-room re-implementation** inspired by ChesKit's UX concepts. No ChesKit source code or assets were copied.
+> **ChessKit:** Chess Park's Game Review UI and analysis logic are a **clean-room re-implementation** inspired by ChessKit's (`https://chesskit.org/`) UX concepts. No ChessKit source code or assets were copied.
 
 ---
 

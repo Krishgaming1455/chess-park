@@ -35,8 +35,8 @@ For frontend hot-reload during development, run `npm run dev` in `web/` (Vite pr
 
 ## Technical Decisions & Formulas
 
-### ChesKit Licensing Decision
-Chess Park's Game Review feature (evaluation bar, evaluation graph, move classification, and accuracy estimates) is a **clean-room re-implementation** of the review concepts inspired by ChesKit. No ChesKit GPL code or assets were copied into this repository. See [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) for details on Chess Park's own GPL-3.0 obligations from `shakmaty`, `chessground`, and `stockfish`.
+### ChessKit Licensing Decision
+Chess Park's Game Review feature (evaluation bar, evaluation graph, move classification, and accuracy estimates) is a **clean-room re-implementation** of the review concepts inspired by ChessKit (`https://chesskit.org/`). No ChessKit GPL code or assets were copied into this repository. See [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) for details on Chess Park's own GPL-3.0 obligations from `shakmaty`, `chessground`, and `stockfish`.
 
 ### Elo Rating Calculation
 Implemented in `server/src/rating/mod.rs` behind a `RatingCalculator` trait (so Glicko-2 can replace it later):
