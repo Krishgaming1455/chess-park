@@ -1087,8 +1087,8 @@ export function BotPage() {
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,560px)_1fr] lg:items-start">
-        <div className="mx-auto w-full max-w-[560px] space-y-2.5">
+      <div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-[minmax(0,560px)_1fr] lg:items-start">
+        <div className="mx-auto w-full min-w-0 max-w-[560px] space-y-2 sm:space-y-2.5">
           {renderBar(topColor)}
 
           <ChessBoard
