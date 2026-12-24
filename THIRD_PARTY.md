@@ -24,4 +24,4 @@ Chess Park uses the following third-party open-source assets in `web/public/`:
 - **License:** GNU AGPL-3.0 (Lichess `lila` repository)
 
 ## 5. Game Review Architecture Note
-- `web/src/chess/reviewEngine.ts` is an independent clean-room TypeScript implementation inspired by open analysis concepts. No ChesKit GPL code or assets were copied.
+- `web/src/chess/reviewEngine.ts` is an independent clean-room TypeScript implementation inspired by open analysis concepts. No ChessKit GPL code or assets were copied.

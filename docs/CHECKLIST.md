@@ -28,7 +28,7 @@
 - [x] **Gate 3 Verification**: Full game playable against Stockfish levels with zero server-side engine load (`npm run build` passes)
 
 ## Phase 4: Game Review & Analysis
-- [x] **Engine-Review**: ChesKit-inspired analysis worker (`reviewEngine.ts`), evaluation graph data, move classification (best/excellent/good/inaccuracy/mistake/blunder/book), accuracy formula, best-move arrows, PGN import review, stop/progress, local cache
+- [x] **Engine-Review**: ChessKit-inspired analysis worker (`reviewEngine.ts`), evaluation graph data, move classification (best/excellent/good/inaccuracy/mistake/blunder/book), accuracy formula, best-move arrows, PGN import review, stop/progress, local cache
 - [x] **Frontend-Shell**: Game Review page (`/review`), eval bar/graph, move-by-move navigation, classification badges, Review button after games
 - [x] **Gate 4 Verification**: Completed game reviewable move by move with real Stockfish analysis (`npm run build` passes)
 

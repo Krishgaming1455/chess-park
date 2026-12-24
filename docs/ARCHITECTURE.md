@@ -62,4 +62,4 @@ Cloudflare Edge ──▶ cloudflared (local daemon on Ubuntu)
 
 ### 3.7 Licensing Strategy
 - `chessground` (GPL-3.0) and `stockfish.wasm` (GPL-3.0) are GPL-licensed.
-- The frontend (`web/`) and overall distribution compliance (including ChesKit-inspired review re-implementation vs reuse) will be documented in `docs/THIRD_PARTY.md` and `README.md`. Game review logic will be cleanly implemented in `web/src/chess/` using `chess.js` / `shakmaty`-compatible FEN/SAN helpers and Stockfish WASM without copying ChesKit GPL code unless explicitly attributed and GPL-compliant.
+- The frontend (`web/`) and overall distribution compliance (including ChessKit-inspired review re-implementation vs reuse) will be documented in `docs/THIRD_PARTY.md` and `README.md`. Game review logic will be cleanly implemented in `web/src/chess/` using `chess.js` / `shakmaty`-compatible FEN/SAN helpers and Stockfish WASM without copying ChessKit GPL code unless explicitly attributed and GPL-compliant.
