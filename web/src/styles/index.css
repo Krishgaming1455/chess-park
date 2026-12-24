@@ -1,0 +1,217 @@
+@import "tailwindcss";
+@import "chessground/assets/chessground.base.css";
+@import "chessground/assets/chessground.brown.css";
+@import "chessground/assets/chessground.cburnett.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-surface-bg: var(--cp-surface-bg);
+  --color-surface-panel: var(--cp-surface-panel);
+  --color-surface-elevated: var(--cp-surface-elevated);
+  --color-surface-hover: var(--cp-surface-hover);
+  --color-border-subtle: var(--cp-border-subtle);
+  --color-border-strong: var(--cp-border-strong);
+  --color-ink-primary: var(--cp-ink-primary);
+  --color-ink-secondary: var(--cp-ink-secondary);
+  --color-ink-muted: var(--cp-ink-muted);
+  --color-accent: #81b64c;
+  --color-accent-hover: #95bb4a;
+  --color-accent-soft: rgba(129, 182, 76, 0.16);
+}
+
+:root {
+  --cp-surface-bg: #f6f8fa;
+  --cp-surface-panel: #ffffff;
+  --cp-surface-elevated: #f0f3f6;
+  --cp-surface-hover: #eaeef2;
+  --cp-border-subtle: #d8dee4;
+  --cp-border-strong: #afb8c1;
+  --cp-ink-primary: #1f2328;
+  --cp-ink-secondary: #4d5562;
+  --cp-ink-muted: #6e7781;
+}
+
+.dark {
+  --cp-surface-bg: #302e2b;
+  --cp-surface-panel: #262421;
+  --cp-surface-elevated: #3c3934;
+  --cp-surface-hover: #45423c;
+  --cp-border-subtle: #3f3c37;
+  --cp-border-strong: #534f49;
+  --cp-ink-primary: #ffffff;
+  --cp-ink-secondary: #c3c2c0;
+  --cp-ink-muted: #8b8987;
+}
+
+html,
+body {
+  min-height: 100%;
+  overflow-x: clip;
+  overflow-anchor: none;
+  overscroll-behavior-y: contain;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Prevent mobile page scrolling/jiggling while touching or dragging on an interactive board */
+.board-interactive,
+.board-interactive cg-container,
+.board-interactive cg-board {
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+/* Board theme overrides */
+.board-theme-emerald cg-board {
+  background-color: #eeeed2;
+  background-image: conic-gradient(
+    #769656 90deg,
+    #eeeed2 90deg 180deg,
+    #769656 180deg 270deg,
+    #eeeed2 270deg
+  );
+  background-size: 25% 25%;
+}
+
+.board-theme-slate cg-board {
+  background-color: #dee3e6;
+  background-image: conic-gradient(
+    #6d8299 90deg,
+    #dee3e6 90deg 180deg,
+    #6d8299 180deg 270deg,
+    #dee3e6 270deg
+  );
+  background-size: 25% 25%;
+}
+
+.board-theme-brown cg-board {
+  background-color: #f0d9b5;
+  background-image: conic-gradient(
+    #b58863 90deg,
+    #f0d9b5 90deg 180deg,
+    #b58863 180deg 270deg,
+    #f0d9b5 270deg
+  );
+  background-size: 25% 25%;
+}
+
+.board-theme-custom cg-board {
+  background-color: var(--cp-board-light, #f0d9b5);
+  background-image: conic-gradient(
+    var(--cp-board-dark, #b58863) 90deg,
+    var(--cp-board-light, #f0d9b5) 90deg 180deg,
+    var(--cp-board-dark, #b58863) 180deg 270deg,
+    var(--cp-board-light, #f0d9b5) 270deg
+  );
+  background-size: 25% 25%;
+}
+
+/* Piece set visual variants */
+.piece-set-merida cg-board piece.white.king { background-image: url('/pieces/merida/wK.svg'); }
+.piece-set-merida cg-board piece.white.queen { background-image: url('/pieces/merida/wQ.svg'); }
+.piece-set-merida cg-board piece.white.rook { background-image: url('/pieces/merida/wR.svg'); }
+.piece-set-merida cg-board piece.white.bishop { background-image: url('/pieces/merida/wB.svg'); }
+.piece-set-merida cg-board piece.white.knight { background-image: url('/pieces/merida/wN.svg'); }
+.piece-set-merida cg-board piece.white.pawn { background-image: url('/pieces/merida/wP.svg'); }
+.piece-set-merida cg-board piece.black.king { background-image: url('/pieces/merida/bK.svg'); }
+.piece-set-merida cg-board piece.black.queen { background-image: url('/pieces/merida/bQ.svg'); }
+.piece-set-merida cg-board piece.black.rook { background-image: url('/pieces/merida/bR.svg'); }
+.piece-set-merida cg-board piece.black.bishop { background-image: url('/pieces/merida/bB.svg'); }
+.piece-set-merida cg-board piece.black.knight { background-image: url('/pieces/merida/bN.svg'); }
+.piece-set-merida cg-board piece.black.pawn { background-image: url('/pieces/merida/bP.svg'); }
+
+.piece-set-alpha cg-board piece.white.king { background-image: url('/pieces/alpha/wK.svg'); }
+.piece-set-alpha cg-board piece.white.queen { background-image: url('/pieces/alpha/wQ.svg'); }
+.piece-set-alpha cg-board piece.white.rook { background-image: url('/pieces/alpha/wR.svg'); }
+.piece-set-alpha cg-board piece.white.bishop { background-image: url('/pieces/alpha/wB.svg'); }
+.piece-set-alpha cg-board piece.white.knight { background-image: url('/pieces/alpha/wN.svg'); }
+.piece-set-alpha cg-board piece.white.pawn { background-image: url('/pieces/alpha/wP.svg'); }
+.piece-set-alpha cg-board piece.black.king { background-image: url('/pieces/alpha/bK.svg'); }
+.piece-set-alpha cg-board piece.black.queen { background-image: url('/pieces/alpha/bQ.svg'); }
+.piece-set-alpha cg-board piece.black.rook { background-image: url('/pieces/alpha/bR.svg'); }
+.piece-set-alpha cg-board piece.black.bishop { background-image: url('/pieces/alpha/bB.svg'); }
+.piece-set-alpha cg-board piece.black.knight { background-image: url('/pieces/alpha/bN.svg'); }
+.piece-set-alpha cg-board piece.black.pawn { background-image: url('/pieces/alpha/bP.svg'); }
+
+.piece-set-custom cg-board piece {
+  filter: var(--cp-piece-filter, none);
+}
+
+.piece-set-neo cg-board piece.white.king { background-image: url('/pieces/neo/wK.svg'); }
+.piece-set-neo cg-board piece.white.queen { background-image: url('/pieces/neo/wQ.svg'); }
+.piece-set-neo cg-board piece.white.rook { background-image: url('/pieces/neo/wR.svg'); }
+.piece-set-neo cg-board piece.white.bishop { background-image: url('/pieces/neo/wB.svg'); }
+.piece-set-neo cg-board piece.white.knight { background-image: url('/pieces/neo/wN.svg'); }
+.piece-set-neo cg-board piece.white.pawn { background-image: url('/pieces/neo/wP.svg'); }
+.piece-set-neo cg-board piece.black.king { background-image: url('/pieces/neo/bK.svg'); }
+.piece-set-neo cg-board piece.black.queen { background-image: url('/pieces/neo/bQ.svg'); }
+.piece-set-neo cg-board piece.black.rook { background-image: url('/pieces/neo/bR.svg'); }
+.piece-set-neo cg-board piece.black.bishop { background-image: url('/pieces/neo/bB.svg'); }
+.piece-set-neo cg-board piece.black.knight { background-image: url('/pieces/neo/bN.svg'); }
+.piece-set-neo cg-board piece.black.pawn { background-image: url('/pieces/neo/bP.svg'); }
+
+/* Chess.com-style board highlights, move dots, drag lift, coordinates, and badge pop */
+.cg-wrap cg-board square.last-move {
+  background-color: rgba(255, 255, 51, 0.45);
+}
+
+.cg-wrap cg-board square.selected {
+  background-color: rgba(255, 255, 51, 0.5);
+}
+
+.cg-wrap cg-board square.check {
+  background: radial-gradient(
+    ellipse at center,
+    rgba(255, 0, 0, 1) 0%,
+    rgba(231, 0, 0, 0.85) 28%,
+    rgba(169, 0, 0, 0) 72%
+  );
+}
+
+.cg-wrap cg-board square.move-dest {
+  background: radial-gradient(rgba(0, 0, 0, 0.16) 20%, rgba(0, 0, 0, 0) 22%);
+}
+
+.cg-wrap cg-board square.move-dest.oc {
+  background: radial-gradient(transparent 0%, transparent 78%, rgba(0, 0, 0, 0.18) 80%);
+}
+
+.cg-wrap cg-board square.move-dest:hover {
+  background: radial-gradient(rgba(0, 0, 0, 0.24) 24%, rgba(0, 0, 0, 0) 26%);
+}
+
+.cg-wrap cg-board piece.dragging {
+  cursor: grabbing;
+  filter: drop-shadow(0 8px 12px rgba(0, 0, 0, 0.45));
+  z-index: 10;
+}
+
+.cg-wrap coords {
+  font-weight: 700;
+  font-size: 11px;
+  text-shadow: none;
+  opacity: 0.9;
+}
+
+@keyframes cp-badge-pop {
+  0% {
+    transform: scale(0.45);
+    opacity: 0;
+  }
+  70% {
+    transform: scale(1.14);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.cp-badge-pop {
+  animation: cp-badge-pop 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}

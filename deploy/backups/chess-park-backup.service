@@ -1,0 +1,22 @@
+[Unit]
+Description=Chess Park Daily SQLite Backup
+After=chess-park.service
+
+[Service]
+Type=oneshot
+User=chess-park
+Group=chess-park
+EnvironmentFile=-/etc/chess-park/.env
+ExecStart=/opt/chess-park/backup.sh
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/chess-park
+ReadOnlyPaths=/opt/chess-park /etc/chess-park
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=chess-park-backup

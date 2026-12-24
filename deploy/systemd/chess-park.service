@@ -1,0 +1,45 @@
+[Unit]
+Description=Chess Park Self-Hosted Multiplayer Chess Server
+Documentation=https://github.com/chess-park/chess-park
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chess-park
+Group=chess-park
+WorkingDirectory=/opt/chess-park
+EnvironmentFile=/etc/chess-park/.env
+Environment=STATIC_DIR=/opt/chess-park/web/dist
+Environment=PATRICIA_BIN=/opt/chess-park/engines/patricia
+Environment=EDGE_TTS_BIN=/opt/chess-park/tts-venv/bin/edge-tts
+Environment=TTS_CACHE_DIR=/var/lib/chess-park/tts-cache
+ExecStart=/opt/chess-park/chess-park-server
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# Resource & process limits (tuned for 2-core / 4-thread i5-7200U)
+MemoryMax=1500M
+LimitNOFILE=8192
+
+# Systemd sandboxing & hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/chess-park
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+# Structured logging to journald
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=chess-park
+
+[Install]
+WantedBy=multi-user.target

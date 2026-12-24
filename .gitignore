@@ -1,0 +1,16 @@
+# Rust
+target/
+
+# Node / Frontend
+node_modules/
+web/dist/
+
+# Environment & secrets
+.env
+.env.local
+
+# SQLite data & WAL files
+data/
+*.db
+*.db-wal
+*.db-shm

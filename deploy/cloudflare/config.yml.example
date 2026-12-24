@@ -1,0 +1,13 @@
+# Cloudflare Named Tunnel configuration example
+# Copy to /etc/cloudflared/config.yml after creating a tunnel with `cloudflared tunnel create chess-park`
+# and routing DNS with `cloudflared tunnel route dns chess-park chess.example.com`.
+#
+# Do NOT commit real tunnel credentials or UUIDs.
+
+tunnel: <TUNNEL-UUID>
+credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  - hostname: chess.example.com
+    service: http://127.0.0.1:8080
+  - service: http_status:404

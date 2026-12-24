@@ -1,6 +1,6 @@
-# Chess Park — Frozen Contracts (v1.1)
+# Chess Park — Frozen Contracts (v1.2)
 
-> **Status:** FROZEN (Phase 0 + User Amendments). Any change requires Lead approval and a changelog entry at the bottom of this document.
+> **Status:** FROZEN (Phase 0 + User Amendments + v1.2 Social & Analysis). Any change requires Lead approval and a changelog entry at the bottom of this document.
 > Frontend and backend workers build against this contract in parallel.
 
 ---
@@ -127,6 +127,34 @@ CREATE TABLE rating_history (
 CREATE INDEX idx_rating_history_user_cat ON rating_history(user_id, category, recorded_at ASC);
 ```
 
+### `friendships` (v1.2)
+```sql
+CREATE TABLE friendships (
+    id TEXT PRIMARY KEY,
+    requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    addressee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL, -- "pending" | "accepted" | "declined"
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(requester_id, addressee_id)
+);
+CREATE INDEX idx_friendships_addressee ON friendships(addressee_id, status);
+CREATE INDEX idx_friendships_requester ON friendships(requester_id, status);
+```
+
+### `game_chat_messages` (v1.2)
+```sql
+CREATE TABLE game_chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+    sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sender_username TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_game_chat_game_id ON game_chat_messages(game_id, id ASC);
+```
+
 ---
 
 ## 2. Security, Origin Checks, Argon2id & Abuse Caps
@@ -219,6 +247,13 @@ All responses use JSON (`application/json`). Errors return:
   Server validates every move from starting position with Shakmaty, builds canonical SAN/FEN/PGN, enforces `rated = 0`, `opponent_type = 'bot'`, and returns `{ "gameId": "..." }`.
 - `GET /api/v1/users/:username` -> `200 OK` -> `PublicProfile` (profile, ratings, recent games including bot games, rating history, top opponents)
 
+### Friends (v1.2)
+- `GET /api/v1/friends` -> `200 OK` -> `{ "friends": FriendSummary[], "incoming": FriendRequestSummary[], "outgoing": FriendRequestSummary[] }`
+- `POST /api/v1/friends/request` -> `201 Created` (Body: `{ "username": "Opponent" }`) -> `FriendRequestSummary`
+- `POST /api/v1/friends/:id/accept` -> `200 OK` (addressee only)
+- `POST /api/v1/friends/:id/decline` -> `200 OK` (addressee only)
+- `DELETE /api/v1/friends/:id` -> `204 No Content` (either party; removes friendship or cancels pending request)
+
 ---
 
 ## 4. WebSocket Protocol (`/ws`)
@@ -242,7 +277,8 @@ export type ClientWsMessage =
   | { type: "game:draw_accept"; gameId: string }
   | { type: "game:draw_decline"; gameId: string }
   | { type: "game:rematch_offer"; gameId: string }
-  | { type: "game:rematch_accept"; gameId: string };
+  | { type: "game:rematch_accept"; gameId: string }
+  | { type: "game:chat"; gameId: string; text: string };
 
 // Server -> Client
 export type ServerWsMessage =
@@ -261,7 +297,8 @@ export type ServerWsMessage =
   | { type: "game:draw_declined"; gameId: string }
   | { type: "game:rematch_offered"; gameId: string; by: "white" | "black" }
   | { type: "game:rematch_created"; gameId: string; newGameId: string }
-  | { type: "game:opponent_status"; gameId: string; connected: boolean; graceSecondsRemaining?: number };
+  | { type: "game:opponent_status"; gameId: string; connected: boolean; graceSecondsRemaining?: number }
+  | { type: "game:chat_message"; gameId: string; message: ChatMessage };
 ```
 
 ### Clock Lag Handling, Startup Recovery & Dual Disconnect Policy
@@ -337,11 +374,21 @@ export interface LiveGameState {
   whiteConnected: boolean;
   blackConnected: boolean;
   spectatorCount: number;
+  chat?: ChatMessage[];
+}
+
+export interface ChatMessage {
+  id: number;
+  senderId: string;
+  senderUsername: string;
+  text: string;
+  createdAt: string;
 }
 ```
 
 ---
 
 ## Changelog
+- `v1.2 (2026-12-14)`: Added `friendships` table & `/api/v1/friends` REST API, `game_chat_messages` table & `game:chat` / `game:chat_message` WebSocket messages (max 280 chars).
 - `v1.1 (2026-12-14)`: Added live game persistence & startup recovery, bot game persistence (`POST /api/v1/games/bot`, `opponent_type`, `bot_level`), Origin checks, Argon2id `spawn_blocking` + semaphore tuning, 6-month sliding guest sessions, rating integrity caps, abuse caps in `.env`, clock lag allowance (<=150ms), and dual-disconnect policy.
 - `v1.0 (2026-12-14)`: Initial frozen contract by Lead Agent.
