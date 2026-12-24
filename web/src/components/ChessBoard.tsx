@@ -304,7 +304,22 @@ export function ChessBoard({
       selectable: { enabled: Boolean(movableColor) },
     });
     cgRef.current = cg;
+    let rafId = 0;
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            cancelAnimationFrame(rafId);
+            rafId = requestAnimationFrame(() => {
+              cgRef.current?.redrawAll();
+            });
+          })
+        : null;
+    if (ro && containerRef.current) {
+      ro.observe(containerRef.current);
+    }
     return () => {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
       if (premoveTimerRef.current !== null) {
         window.clearTimeout(premoveTimerRef.current);
         premoveTimerRef.current = null;
@@ -436,7 +451,7 @@ export function ChessBoard({
         }
       }}
       className={`relative aspect-square w-full overflow-hidden rounded-lg border border-border-subtle shadow-lg board-theme-${prefs.boardTheme} piece-set-${prefs.pieceSet} ${
-        movableColor ? 'board-interactive' : ''
+        movableColor || onMove ? 'board-interactive' : ''
       }`}
     >
       <div ref={containerRef} className="h-full w-full" />
