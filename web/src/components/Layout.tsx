@@ -343,8 +343,125 @@ export function Layout({ children }: { children: ReactNode }) {
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-surface-bg text-ink-primary">
-      <header className="sticky top-0 z-40 border-b border-border-subtle bg-surface-panel/95 backdrop-blur-xs">
+    <div className="flex min-h-screen flex-col lg:flex-row bg-surface-bg text-ink-primary">
+      {/* Desktop Left Sidebar (Lumichess-style) */}
+      <aside className="hidden lg:flex lg:w-56 lg:shrink-0 lg:flex-col lg:justify-between lg:sticky lg:top-0 lg:h-screen border-r border-border-subtle bg-surface-panel px-3 py-4">
+        <div className="space-y-5 overflow-y-auto">
+          <Link
+            to="/"
+            className="flex items-center gap-2.5 px-2 text-lg font-extrabold tracking-tight text-ink-primary"
+          >
+            <img
+              src="/favicon.svg"
+              alt=""
+              className="h-7 w-7 shrink-0 rounded-md"
+              width={28}
+              height={28}
+            />
+            <span>Chess Park</span>
+          </Link>
+
+          <nav className="flex flex-col gap-1" aria-label="Sidebar Primary">
+            {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={end}
+                className={({ isActive }) =>
+                  `flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                    isActive
+                      ? 'bg-accent-soft text-accent'
+                      : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
+                  }`
+                }
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{label}</span>
+              </NavLink>
+            ))}
+          </nav>
+        </div>
+
+        <div className="space-y-2 border-t border-border-subtle pt-3">
+          <button
+            type="button"
+            onClick={() =>
+              openSwitchDevice({
+                redirectPath: location.pathname.startsWith('/game/')
+                  ? location.pathname
+                  : myActiveGames[0]
+                    ? `/game/${myActiveGames[0].gameId}`
+                    : '/',
+                tab: 'send',
+              })
+            }
+            className="flex w-full items-center gap-2.5 rounded-lg border border-border-subtle bg-surface-elevated px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
+          >
+            <MonitorSmartphone className="h-4 w-4 text-accent" />
+            <span>Switch Device</span>
+          </button>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={
+                prefs.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
+              }
+              title={prefs.theme === 'dark' ? 'Light Theme' : 'Dark Theme'}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
+            >
+              {prefs.theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              <span>{prefs.theme === 'dark' ? 'Light' : 'Dark'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/settings')}
+              aria-label="Settings"
+              title="Settings"
+              className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border cursor-pointer ${
+                isSettingsOpen
+                  ? 'border-accent bg-accent-soft text-accent'
+                  : 'border-border-subtle bg-surface-elevated text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
+              }`}
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {loading ? (
+            <div className="h-9 w-full animate-pulse rounded-lg bg-surface-elevated" />
+          ) : user ? (
+            <div className="flex items-center gap-1.5">
+              <Link
+                to={`/profile/${encodeURIComponent(user.username)}`}
+                className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-border-subtle bg-surface-elevated px-2.5 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+              >
+                <User className="h-3.5 w-3.5 shrink-0 text-accent" />
+                <span className="truncate">{user.username}</span>
+              </Link>
+              <button
+                type="button"
+                onClick={() => openAuthModal(user.isClaimed ? 'login' : 'claim')}
+                className="shrink-0 rounded-lg bg-accent px-2.5 py-2 text-xs font-semibold text-white hover:bg-accent-hover cursor-pointer"
+              >
+                {user.isClaimed ? 'Acct' : 'Claim'}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => openAuthModal('login')}
+              className="w-full rounded-lg border border-border-subtle bg-surface-elevated py-2 text-xs font-semibold text-ink-primary hover:bg-surface-hover cursor-pointer"
+            >
+              Log In
+            </button>
+          )}
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+      <header className="sticky top-0 z-40 border-b border-border-subtle bg-surface-panel/95 backdrop-blur-xs lg:hidden">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4">
           <div className="flex flex-1 items-center gap-2 lg:gap-3 xl:gap-5 min-w-0">
             <Link
@@ -646,6 +763,7 @@ export function Layout({ children }: { children: ReactNode }) {
           </div>
         </div>
       </footer>
+      </div>
 
       <AuthModal />
       <SwitchDeviceModal />

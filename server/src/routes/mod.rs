@@ -24,6 +24,7 @@ pub fn build_router(state: AppState) -> Router {
     let api_routes = Router::new()
         .route("/health", get(health::health))
         .route("/me", get(auth::me))
+        .route("/me/linked-profiles", post(auth::update_linked_profiles))
         .route("/auth/claim", post(auth::claim))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))

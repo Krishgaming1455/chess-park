@@ -28,6 +28,8 @@ pub struct UserRow {
     pub last_ua: Option<String>,
     pub created_at: String,
     pub last_seen_at: String,
+    pub chesscom_username: Option<String>,
+    pub lichess_username: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -70,6 +72,8 @@ pub struct UserProfile {
     pub peaks: RatingsSummary,
     pub stats: UserStats,
     pub created_at: String,
+    pub chesscom_username: Option<String>,
+    pub lichess_username: Option<String>,
 }
 
 impl From<UserRow> for UserProfile {
@@ -95,6 +99,8 @@ impl From<UserRow> for UserProfile {
                 draws: row.draws,
             },
             created_at: row.created_at,
+            chesscom_username: row.chesscom_username,
+            lichess_username: row.lichess_username,
         }
     }
 }

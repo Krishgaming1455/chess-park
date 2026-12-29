@@ -357,6 +357,7 @@ export const api = {
   listCommunityPuzzles(
     phase: 'all' | 'opening' | 'middlegame' | 'endgame' = 'all',
     limit = 60,
+    options?: { minRating?: number; maxRating?: number; theme?: string },
   ): Promise<{
     totalCount: number;
     puzzles: {
@@ -373,9 +374,30 @@ export const api = {
       bestUci: string;
       classification: string;
       refutationLine: string;
+      rating?: number;
+      themes?: string;
     }[];
   }> {
     const params = new URLSearchParams({ phase, limit: String(limit) });
+    if (options?.minRating !== undefined) {
+      params.set('minRating', String(options.minRating));
+    }
+    if (options?.maxRating !== undefined) {
+      params.set('maxRating', String(options.maxRating));
+    }
+    if (options?.theme) {
+      params.set('theme', options.theme);
+    }
     return request(`/api/v1/trainer/community-puzzles?${params.toString()}`);
+  },
+
+  updateLinkedProfiles(payload: {
+    chesscomUsername?: string | null;
+    lichessUsername?: string | null;
+  }): Promise<UserProfile> {
+    return request<UserProfile>('/api/v1/me/linked-profiles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

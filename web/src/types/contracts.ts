@@ -309,6 +309,8 @@ export interface UserProfile {
   peaks: UserRatings;
   stats: UserStats;
   createdAt: string;
+  chesscomUsername?: string | null;
+  lichessUsername?: string | null;
 }
 
 export interface HealthResponse {

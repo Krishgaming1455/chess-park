@@ -392,6 +392,15 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
   const [extGames, setExtGames] = useState<ExternalGameItem[]>([]);
   const [extLoading, setExtLoading] = useState(false);
 
+  useEffect(() => {
+    const linked =
+      extSource === 'chesscom' ? user?.chesscomUsername : user?.lichessUsername;
+    if (linked && !extUsername.trim()) {
+      setExtUsername(linked);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [extSource, user?.chesscomUsername, user?.lichessUsername]);
+
   // PGN paste
   const [pgnText, setPgnText] = useState('');
   const [sideFilter, setSideFilter] = useState<'both' | 'w' | 'b'>('both');

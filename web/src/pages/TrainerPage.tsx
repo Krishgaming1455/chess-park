@@ -18,10 +18,13 @@ import {
   Volume2,
   VolumeX,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { CoachEvaluator } from '../chess/coachEvaluator';
 import { ChessBoard } from '../components/ChessBoard';
 import { MistakeTrainer } from '../components/MistakeTrainer';
+import { PuzzleStorm } from '../components/PuzzleStorm';
+import { WoodpeckerTrainer } from '../components/WoodpeckerTrainer';
 import { coachVoice, sanToSpoken } from '../services/coachVoice';
 import { usePreferences } from '../store/preferences';
 import {
@@ -58,7 +61,7 @@ export function TrainerPage() {
   const [state, setState] = useState<TrainerState | null>(null);
   const [playerSide, setPlayerSide] = useState<'w' | 'b'>('w');
   const [mode, setMode] = useState<TrainerMode>('mainline');
-  const [drillTab, setDrillTab] = useState<'openings' | 'traps' | 'mistakes'>(
+  const [drillTab, setDrillTab] = useState<'openings' | 'traps' | 'mistakes' | 'woodpecker' | 'storm'>(
     ecoParam || idParam ? 'openings' : 'mistakes',
   );
   const [selectedTrap, setSelectedTrap] = useState<OpeningTrap>(
@@ -401,6 +404,9 @@ export function TrainerPage() {
 
   const isTrapMode = drillTab === 'traps';
   const isMistakeMode = drillTab === 'mistakes';
+  const isWoodpeckerMode = drillTab === 'woodpecker';
+  const isStormMode = drillTab === 'storm';
+  const isSubTrainerMode = isMistakeMode || isWoodpeckerMode || isStormMode;
   const baseOrientation: 'white' | 'black' = isTrapMode
     ? selectedTrap.side === 'b'
       ? 'black'
@@ -496,7 +502,7 @@ export function TrainerPage() {
               <span>Voice</span>
             </button>
 
-            <div className="inline-flex rounded-lg border border-border-subtle bg-surface-elevated p-1 text-xs">
+            <div className="inline-flex flex-wrap rounded-lg border border-border-subtle bg-surface-elevated p-1 text-xs">
               <button
                 type="button"
                 onClick={() => {
@@ -544,9 +550,39 @@ export function TrainerPage() {
                 <Target className="h-3 w-3 text-accent" />
                 My Mistakes
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDrillTab('woodpecker');
+                  setShowHint(false);
+                }}
+                className={`inline-flex min-h-[34px] items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                  drillTab === 'woodpecker'
+                    ? 'bg-surface-panel text-ink-primary shadow-xs'
+                    : 'text-ink-secondary'
+                }`}
+              >
+                <RotateCw className="h-3 w-3 text-amber-400" />
+                Woodpecker
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDrillTab('storm');
+                  setShowHint(false);
+                }}
+                className={`inline-flex min-h-[34px] items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                  drillTab === 'storm'
+                    ? 'bg-surface-panel text-ink-primary shadow-xs'
+                    : 'text-ink-secondary'
+                }`}
+              >
+                <Zap className="h-3 w-3 text-amber-400" />
+                Storm
+              </button>
             </div>
 
-            {!isTrapMode && !isMistakeMode && (
+            {!isTrapMode && !isSubTrainerMode && (
               <>
                 <div className="inline-flex rounded-lg border border-border-subtle bg-surface-elevated p-1 text-xs">
               <button
@@ -604,7 +640,7 @@ export function TrainerPage() {
           </div>
         </div>
 
-        {isMistakeMode ? null : isTrapMode ? (
+        {isSubTrainerMode ? null : isTrapMode ? (
           <div className="space-y-3">
             <div className="flex flex-wrap gap-2">
               {OPENING_TRAPS.map((trap) => {
@@ -725,7 +761,11 @@ export function TrainerPage() {
         )}
       </section>
 
-      {isMistakeMode ? (
+      {isWoodpeckerMode ? (
+        <WoodpeckerTrainer />
+      ) : isStormMode ? (
+        <PuzzleStorm />
+      ) : isMistakeMode ? (
         <MistakeTrainer teacherVoice={teacherVoice} />
       ) : isTrapMode ? (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,560px)_1fr] lg:items-start">

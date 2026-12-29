@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import { ChessBoard } from '../components/ChessBoard';
+import { api, ApiError } from '../services/api';
+import { useAuth } from '../store/auth';
 import {
   NEURAL_VOICES,
   coachVoice,
@@ -73,6 +75,33 @@ export function SettingsPage() {
   const [notifPerm, setNotifPerm] = useState<BrowserNotificationPermission>(() =>
     notificationService.getPermission(),
   );
+  const { user, refreshMe } = useAuth();
+  const [ccUser, setCcUser] = useState(user?.chesscomUsername ?? '');
+  const [liUser, setLiUser] = useState(user?.lichessUsername ?? '');
+  const [linkSaving, setLinkSaving] = useState(false);
+  const [linkMsg, setLinkMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCcUser(user?.chesscomUsername ?? '');
+    setLiUser(user?.lichessUsername ?? '');
+  }, [user?.chesscomUsername, user?.lichessUsername]);
+
+  const handleSaveLinks = async () => {
+    setLinkSaving(true);
+    setLinkMsg(null);
+    try {
+      await api.updateLinkedProfiles({
+        chesscomUsername: ccUser.trim() || null,
+        lichessUsername: liUser.trim() || null,
+      });
+      await refreshMe();
+      setLinkMsg('Saved! Your Chess.com & Lichess profiles sync across devices.');
+    } catch (err) {
+      setLinkMsg(err instanceof ApiError ? err.message : 'Failed to save linked profiles.');
+    } finally {
+      setLinkSaving(false);
+    }
+  };
 
   const handleClose = () => {
     if (window.history.length > 1) {
@@ -662,6 +691,50 @@ export function SettingsPage() {
           >
             {prefs.premoveEnabled ? 'On' : 'Off'}
           </button>
+        </div>
+
+        <div className="border-t border-border-subtle pt-5 space-y-3">
+          <div>
+            <h2 className="text-sm font-semibold text-ink-primary">
+              Linked Chess Profiles
+            </h2>
+            <p className="text-xs text-ink-secondary">
+              Link your Chess.com and Lichess usernames so Trainer &amp; Review auto-load them on any device.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <label className="space-y-1 text-xs">
+              <span className="text-ink-muted">Chess.com username</span>
+              <input
+                type="text"
+                value={ccUser}
+                onChange={(e) => setCcUser(e.target.value)}
+                placeholder="e.g. queens_pawnz"
+                className="w-full rounded-lg border border-border-subtle bg-surface-bg px-3 py-2 text-xs text-ink-primary focus:border-accent focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1 text-xs">
+              <span className="text-ink-muted">Lichess username</span>
+              <input
+                type="text"
+                value={liUser}
+                onChange={(e) => setLiUser(e.target.value)}
+                placeholder="e.g. DrNykterstein"
+                className="w-full rounded-lg border border-border-subtle bg-surface-bg px-3 py-2 text-xs text-ink-primary focus:border-accent focus:outline-none"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={linkSaving}
+              onClick={() => void handleSaveLinks()}
+              className="inline-flex min-h-[38px] items-center rounded-lg bg-accent px-4 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover cursor-pointer disabled:opacity-50"
+            >
+              {linkSaving ? 'Saving...' : 'Save Linked Profiles'}
+            </button>
+            {linkMsg && <span className="text-xs text-emerald-300">{linkMsg}</span>}
+          </div>
         </div>
       </section>
     </div>

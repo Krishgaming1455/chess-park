@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const MAX_COMMUNITY_PUZZLES: i64 = 5_000;
+const MAX_COMMUNITY_PUZZLES: i64 = 250_000;
 const MAX_BATCH_SUBMIT: usize = 50;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const RATE_MAX_REQS: u32 = 20;
@@ -76,6 +76,9 @@ pub struct ContributePuzzlesResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ListCommunityPuzzlesQuery {
     pub phase: Option<String>,
+    pub min_rating: Option<i64>,
+    pub max_rating: Option<i64>,
+    pub theme: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -95,6 +98,8 @@ pub struct CommunityPuzzleDto {
     pub best_uci: String,
     pub classification: String,
     pub refutation_line: String,
+    pub rating: i64,
+    pub themes: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -239,34 +244,74 @@ pub async fn list_community_puzzles(
     Query(query): Query<ListCommunityPuzzlesQuery>,
 ) -> Result<Json<ListCommunityPuzzlesResponse>, AppError> {
     let limit = query.limit.unwrap_or(60).clamp(1, 120);
+    let min_rating = query.min_rating.unwrap_or(0).clamp(0, 4000);
+    let max_rating = query.max_rating.unwrap_or(4000).clamp(min_rating, 4000);
     let phase_filter = match query.phase.as_deref() {
         Some("opening") => Some("opening"),
         Some("middlegame") => Some("middlegame"),
         Some("endgame") => Some("endgame"),
         _ => None,
     };
+    let theme_filter = query
+        .theme
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|s| format!("%{s}%"));
 
     let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM community_puzzles")
         .fetch_one(&state.pool)
         .await?;
 
-    let rows = if let Some(ph) = phase_filter {
-        sqlx::query(
-            "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to
-             FROM community_puzzles WHERE phase = ? ORDER BY RANDOM() LIMIT ?",
-        )
-        .bind(ph)
-        .bind(limit)
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to
-             FROM community_puzzles ORDER BY RANDOM() LIMIT ?",
-        )
-        .bind(limit)
-        .fetch_all(&state.pool)
-        .await?
+    let rows = match (phase_filter, theme_filter.as_deref()) {
+        (Some(ph), Some(th)) => {
+            sqlx::query(
+                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
+                 FROM community_puzzles WHERE phase = ? AND rating >= ? AND rating <= ? AND themes LIKE ? ORDER BY RANDOM() LIMIT ?",
+            )
+            .bind(ph)
+            .bind(min_rating)
+            .bind(max_rating)
+            .bind(th)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?
+        }
+        (Some(ph), None) => {
+            sqlx::query(
+                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
+                 FROM community_puzzles WHERE phase = ? AND rating >= ? AND rating <= ? ORDER BY RANDOM() LIMIT ?",
+            )
+            .bind(ph)
+            .bind(min_rating)
+            .bind(max_rating)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?
+        }
+        (None, Some(th)) => {
+            sqlx::query(
+                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
+                 FROM community_puzzles WHERE rating >= ? AND rating <= ? AND themes LIKE ? ORDER BY RANDOM() LIMIT ?",
+            )
+            .bind(min_rating)
+            .bind(max_rating)
+            .bind(th)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?
+        }
+        (None, None) => {
+            sqlx::query(
+                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
+                 FROM community_puzzles WHERE rating >= ? AND rating <= ? ORDER BY RANDOM() LIMIT ?",
+            )
+            .bind(min_rating)
+            .bind(max_rating)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?
+        }
     };
 
     let puzzles = rows
@@ -296,6 +341,8 @@ pub async fn list_community_puzzles(
                 best_uci: row.get("best_uci"),
                 classification: row.get("classification"),
                 refutation_line: row.get("refutation_line"),
+                rating: row.get("rating"),
+                themes: row.get("themes"),
             }
         })
         .collect();

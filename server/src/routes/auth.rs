@@ -60,6 +60,57 @@ pub async fn me(
     Ok((updated_jar, Json(UserProfile::from(user))))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedProfilesRequest {
+    pub chesscom_username: Option<String>,
+    pub lichess_username: Option<String>,
+}
+
+fn sanitize_external_username(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 32
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(AppError::bad_request(
+            "INVALID_USERNAME",
+            "Linked usernames must be 1-32 characters (letters, numbers, _ or -)",
+        ));
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub async fn update_linked_profiles(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(body): Json<LinkedProfilesRequest>,
+) -> Result<(CookieJar, Json<UserProfile>), AppError> {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let (user, updated_jar) = get_or_create_guest(&state, jar, ip, ua).await?;
+    let chesscom = sanitize_external_username(body.chesscom_username.as_deref())?;
+    let lichess = sanitize_external_username(body.lichess_username.as_deref())?;
+
+    sqlx::query("UPDATE users SET chesscom_username = ?, lichess_username = ? WHERE id = ?")
+        .bind(&chesscom)
+        .bind(&lichess)
+        .bind(&user.id)
+        .execute(&state.pool)
+        .await?;
+
+    let mut updated = user;
+    updated.chesscom_username = chesscom;
+    updated.lichess_username = lichess;
+    Ok((updated_jar, Json(UserProfile::from(updated))))
+}
+
 pub async fn claim(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,

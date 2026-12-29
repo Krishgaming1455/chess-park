@@ -4,10 +4,12 @@ import {
   Bot,
   Clock,
   Eye,
+  Flame,
   Plus,
   Radio,
   Search,
   ShieldCheck,
+  Sparkles,
   Swords,
   Trash2,
   Users,
@@ -235,16 +237,77 @@ export function HomePage() {
     }
   };
 
+  const greeting = (() => {
+    const h = new Date().getHours();
+    if (h < 12) return 'Good morning';
+    if (h < 18) return 'Good afternoon';
+    return 'Good evening';
+  })();
+
+  const [dailyStreak] = useState<number>(() => {
+    try {
+      const key = 'chesspark_daily_streak_v1';
+      const today = new Date().toISOString().slice(0, 10);
+      const raw = window.localStorage.getItem(key);
+      const prev = raw ? (JSON.parse(raw) as { date?: string; count?: number }) : {};
+      if (prev.date === today && typeof prev.count === 'number') return prev.count;
+      const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+      const count = prev.date === yesterday ? (prev.count ?? 0) + 1 : 1;
+      window.localStorage.setItem(key, JSON.stringify({ date: today, count }));
+      return count;
+    } catch {
+      return 1;
+    }
+  });
+
   return (
     <div className="space-y-6">
+      {/* Greeting + Daily Streak */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-xl font-bold tracking-tight text-ink-primary sm:text-2xl">
+          {greeting}{user?.username ? `, ${user.username}` : ''}
+        </h1>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-surface-panel px-3 py-1 text-xs font-semibold text-amber-300 tabular-nums">
+          <Flame className="h-3.5 w-3.5 text-amber-400" />
+          {dailyStreak} day streak
+        </span>
+      </div>
+
+      {/* Lumichess-style Hero Trainer Banner */}
+      <section className="flex flex-col gap-4 rounded-2xl border border-amber-500/30 bg-gradient-to-r from-surface-panel via-surface-panel to-amber-500/10 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
+        <div className="space-y-1.5">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
+            Chess Park Trainer · Free Stockfish WASM
+          </span>
+          <h2 className="text-xl font-extrabold tracking-tight text-ink-primary sm:text-2xl">
+            We read <span className="text-amber-400">every game</span> you have played.
+          </h2>
+          <p className="text-xs sm:text-sm text-ink-secondary">
+            Import Chess.com or Lichess games, unlock your 6-axis Skill Profile, and drill Woodpecker cycles or Puzzle Storm.
+          </p>
+        </div>
+        <div className="flex shrink-0 flex-col items-stretch sm:items-center gap-1.5">
+          <Link
+            to="/trainer"
+            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 py-2.5 text-sm font-bold text-zinc-950 hover:bg-amber-300 transition-colors"
+          >
+            <Sparkles className="h-4 w-4" />
+            Open Trainer
+          </Link>
+          <span className="text-[10px] text-ink-muted text-center">
+            100% free · runs in your browser
+          </span>
+        </div>
+      </section>
+
       {/* Top Action Bar & Quick Play */}
       <section className="rounded-xl border border-border-subtle bg-surface-panel p-5 sm:p-6">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-xl font-bold tracking-tight text-ink-primary sm:text-2xl">
+              <h2 className="text-lg font-bold tracking-tight text-ink-primary sm:text-xl">
                 Play Chess
-              </h1>
+              </h2>
               <button
                 type="button"
                 onClick={() => setShowOnlinePanel((v) => !v)}
