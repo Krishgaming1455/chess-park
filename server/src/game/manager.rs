@@ -59,6 +59,7 @@ pub struct GameRow {
     pub white_rating_after: Option<i64>,
     pub black_rating_after: Option<i64>,
     pub is_shared: i64,
+    pub is_public: i64,
     pub started_at: String,
     pub ended_at: Option<String>,
 }
@@ -107,6 +108,7 @@ pub struct LiveGame {
     pub initial_white_ms: i64,
     pub initial_black_ms: i64,
     pub is_shared: bool,
+    pub is_public: bool,
     pub moves: Vec<MoveRecord>,
     pub pgn: String,
     pub started_at: String,
@@ -131,6 +133,7 @@ impl LiveGame {
             Some(uid) if self.black_id.as_deref() == Some(uid) => "black".to_string(),
             _ => "spectator".to_string(),
         };
+        let is_spectator = your_color == "spectator";
         let (white_ms, black_ms) = if self.status == "active" {
             self.clock.snapshot(now)
         } else {
@@ -163,7 +166,11 @@ impl LiveGame {
             white_connected: !self.white_conns.is_empty(),
             black_connected: !self.black_conns.is_empty(),
             spectator_count: self.spectator_conns.len(),
-            chat: Some(self.chat.clone()),
+            chat: if is_spectator {
+                None
+            } else {
+                Some(self.chat.clone())
+            },
         }
     }
 
@@ -172,6 +179,12 @@ impl LiveGame {
             let _ = tx.try_send(msg.clone());
         }
         for tx in self.spectator_conns.values() {
+            let _ = tx.try_send(msg.clone());
+        }
+    }
+
+    pub fn broadcast_to_players(&self, msg: &ServerWsMessage) {
+        for (_, tx) in self.player_senders.values() {
             let _ = tx.try_send(msg.clone());
         }
     }
@@ -310,6 +323,7 @@ impl RealtimeState {
                 initial_white_ms,
                 initial_black_ms,
                 is_shared: row.is_shared != 0,
+                is_public: row.is_public != 0,
                 moves,
                 pgn: row.pgn,
                 started_at: row.started_at,
@@ -386,16 +400,29 @@ impl RealtimeState {
             }
 
             let end_info = if let Some(loser) = g.clock.check_timeout(now) {
-                let result = match loser {
-                    Color::White => "0-1",
-                    Color::Black => "1-0",
+                let winner_color = match loser {
+                    Color::White => Color::Black,
+                    Color::Black => Color::White,
                 };
-                Some((
-                    "completed".to_string(),
-                    result.to_string(),
-                    "timeout".to_string(),
-                    g.rated,
-                ))
+                if g.position.has_insufficient_material_for(winner_color) {
+                    Some((
+                        "completed".to_string(),
+                        "1/2-1/2".to_string(),
+                        "insufficient_material".to_string(),
+                        g.rated,
+                    ))
+                } else {
+                    let result = match winner_color {
+                        Color::White => "1-0",
+                        Color::Black => "0-1",
+                    };
+                    Some((
+                        "completed".to_string(),
+                        result.to_string(),
+                        "timeout".to_string(),
+                        g.rated,
+                    ))
+                }
             } else if let Some(deadline) = g.dual_disconnect_deadline {
                 if now >= deadline && g.white_conns.is_empty() && g.black_conns.is_empty() {
                     if g.moves.len() < 2 {
@@ -445,15 +472,44 @@ impl RealtimeState {
 
     async fn prune_stale_state(&self) {
         let now_ms = Utc::now().timestamp_millis();
-        let mut bot_matches = self.bot_matches.write().await;
-        bot_matches.retain(|_, v| {
-            let age_ms = now_ms.saturating_sub(v.updated_at_ms);
-            if v.status == "completed" {
-                age_ms < 600_000
-            } else {
-                age_ms < 7_200_000
-            }
-        });
+        {
+            let mut bot_matches = self.bot_matches.write().await;
+            bot_matches.retain(|_, v| {
+                let age_ms = now_ms.saturating_sub(v.updated_at_ms);
+                if v.status == "completed" {
+                    age_ms < 600_000
+                } else {
+                    age_ms < 7_200_000
+                }
+            });
+        }
+
+        // Delete unclaimed guest accounts older than 7 days that never played or interacted (max once/hour)
+        static LAST_GUEST_PRUNE_MS: std::sync::atomic::AtomicI64 =
+            std::sync::atomic::AtomicI64::new(0);
+        let last = LAST_GUEST_PRUNE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= 3_600_000
+            && LAST_GUEST_PRUNE_MS
+                .compare_exchange(last, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            let cutoff = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+            let _ = sqlx::query(
+                "DELETE FROM users
+                 WHERE is_claimed = 0
+                   AND games_played = 0
+                   AND last_seen_at < ?
+                   AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id AND s.expires_at > ?)
+                   AND NOT EXISTS (SELECT 1 FROM games g WHERE g.white_id = users.id OR g.black_id = users.id)
+                   AND NOT EXISTS (SELECT 1 FROM tournament_participants tp WHERE tp.user_id = users.id)
+                   AND NOT EXISTS (SELECT 1 FROM friendships f WHERE f.requester_id = users.id OR f.addressee_id = users.id)
+                   AND NOT EXISTS (SELECT 1 FROM feedback_items fb WHERE fb.user_id = users.id)",
+            )
+            .bind(&cutoff)
+            .bind(&Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await;
+        }
     }
 
     pub async fn broadcast_lobby(&self, msg: &ServerWsMessage) {
@@ -675,7 +731,7 @@ impl RealtimeState {
         let mut active_games = Vec::new();
         for arc in game_arcs {
             let g = arc.lock().await;
-            if g.status == "active" && g.opponent_type != "bot" {
+            if g.status == "active" && g.opponent_type != "bot" && g.is_public {
                 active_games.push(ActiveGameSummary {
                     game_id: g.game_id.clone(),
                     time_control: g.time_control.clone(),
@@ -693,6 +749,7 @@ impl RealtimeState {
         let recent_rows: Vec<GameRow> = sqlx::query_as(
             "SELECT * FROM games
              WHERE status IN ('completed', 'aborted')
+               AND (is_public = 1 OR is_shared = 1)
              ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 20",
         )
         .fetch_all(&self.pool)
@@ -1102,6 +1159,7 @@ impl RealtimeState {
                 row.initial_fen.as_deref(),
                 row.white_time_ms,
                 row.black_time_ms,
+                row.is_public != 0,
             )
             .await
         {
@@ -1191,7 +1249,7 @@ impl RealtimeState {
         spec: TimeControlSpec,
         rated: bool,
     ) -> Result<String, AppError> {
-        self.create_live_game_with_options(white_user, black_user, spec, rated, None, None, None)
+        self.create_live_game_with_options(white_user, black_user, spec, rated, None, None, None, true)
             .await
     }
 
@@ -1204,6 +1262,7 @@ impl RealtimeState {
         custom_initial_fen: Option<&str>,
         custom_white_ms: Option<i64>,
         custom_black_ms: Option<i64>,
+        is_public: bool,
     ) -> Result<String, AppError> {
         let requested_fen = custom_initial_fen
             .map(str::trim)
@@ -1250,8 +1309,8 @@ impl RealtimeState {
             "INSERT INTO games (
                 id, white_id, black_id, opponent_type, bot_level, time_control, category, rated,
                 status, result, termination, initial_fen, final_fen, pgn, moves_json,
-                white_ms, black_ms, initial_white_ms, initial_black_ms, last_move_at, white_rating_before, black_rating_before, started_at
-             ) VALUES (?, ?, ?, 'human', NULL, ?, ?, ?, 'active', '*', NULL, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, ?, ?, ?)",
+                white_ms, black_ms, initial_white_ms, initial_black_ms, last_move_at, white_rating_before, black_rating_before, is_public, started_at
+             ) VALUES (?, ?, ?, 'human', NULL, ?, ?, ?, 'active', '*', NULL, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
         )
         .bind(&game_id)
         .bind(&white_user.id)
@@ -1268,6 +1327,7 @@ impl RealtimeState {
         .bind(black_ms)
         .bind(w_rating)
         .bind(b_rating)
+        .bind(if is_public { 1_i64 } else { 0_i64 })
         .bind(&now_str)
         .execute(&self.pool)
         .await?;
@@ -1296,6 +1356,7 @@ impl RealtimeState {
             initial_white_ms: white_ms,
             initial_black_ms: black_ms,
             is_shared: false,
+            is_public,
             moves: Vec::new(),
             pgn,
             started_at: now_str,
@@ -1308,7 +1369,7 @@ impl RealtimeState {
             black_conns: HashSet::new(),
             spectator_conns: HashMap::new(),
             player_senders: HashMap::new(),
-            dual_disconnect_deadline: None,
+            dual_disconnect_deadline: Some(Instant::now() + Duration::from_secs(60)),
             ended_instant: None,
             chat: Vec::new(),
         };
@@ -1989,6 +2050,7 @@ impl RealtimeState {
             prev_initial_fen,
             prev_initial_white_ms,
             prev_initial_black_ms,
+            prev_is_public,
         ) = {
             let mut g = game_arc.lock().await;
             if g.status == "active" {
@@ -2022,6 +2084,7 @@ impl RealtimeState {
                 g.initial_fen.clone(),
                 g.initial_white_ms,
                 g.initial_black_ms,
+                g.is_public,
             )
         };
 
@@ -2097,6 +2160,7 @@ impl RealtimeState {
                 custom_initial_fen,
                 custom_white_ms,
                 custom_black_ms,
+                prev_is_public,
             )
             .await
         {
@@ -2320,7 +2384,7 @@ impl RealtimeState {
             let excess = g.chat.len() - 50;
             g.chat.drain(0..excess);
         }
-        g.broadcast(&ServerWsMessage::GameChatMessage {
+        g.broadcast_to_players(&ServerWsMessage::GameChatMessage {
             game_id: game_id.to_string(),
             message,
         });
@@ -2449,6 +2513,7 @@ fn detail_to_live_state(
     }
     .to_string();
 
+    let is_spectator = your_color == "spectator";
     let turn = detail
         .final_fen
         .split(' ')
@@ -2483,6 +2548,10 @@ fn detail_to_live_state(
         white_connected: false,
         black_connected: false,
         spectator_count: 0,
-        chat: Some(chat),
+        chat: if is_spectator {
+            None
+        } else {
+            Some(chat)
+        },
     }
 }

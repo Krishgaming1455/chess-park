@@ -95,6 +95,30 @@ impl GamePosition {
         self.pos.is_check()
     }
 
+    pub fn is_checkmate(&self) -> bool {
+        self.pos.is_checkmate()
+    }
+
+    pub fn is_stalemate(&self) -> bool {
+        self.pos.is_stalemate()
+    }
+
+    /// Returns true if `color` cannot deliver checkmate (lone king, king+knight, or king+bishop).
+    pub fn has_insufficient_material_for(&self, color: Color) -> bool {
+        let board = self.pos.board();
+        let pieces = board.by_color(color);
+        if pieces.count() <= 1 {
+            return true;
+        }
+        let pawns_or_majors =
+            (board.pawns() | board.rooks() | board.queens()) & pieces;
+        if pawns_or_majors.any() {
+            return false;
+        }
+        // Only minor pieces remain; 1 minor piece (B or N) is insufficient to win on timeout
+        pieces.count() <= 2
+    }
+
     pub fn apply_uci(&mut self, uci_str: &str) -> Result<AppliedMove, String> {
         let uci = UciMove::from_ascii(uci_str.trim().as_bytes())
             .map_err(|_| format!("Invalid UCI move: {uci_str}"))?;

@@ -47,8 +47,10 @@ export function ChallengePage() {
     void loadChallenge();
   }, [loadChallenge]);
 
+  const userId = user?.id;
+
   useEffect(() => {
-    if (!id) return;
+    if (!id || !userId) return;
     wsClient.connect();
     const unsubStatus = wsClient.onStatusChange((status) => {
       if (status === 'connected') {
@@ -72,7 +74,7 @@ export function ChallengePage() {
       unsubMsg();
       unsubStatus();
     };
-  }, [id, navigate]);
+  }, [id, userId, navigate]);
 
   const handleAccept = async () => {
     if (!id) return;

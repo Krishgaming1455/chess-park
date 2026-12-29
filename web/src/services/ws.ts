@@ -20,6 +20,21 @@ class WsClient {
   private reconnectAttempts = 0;
   private shouldReconnect = false;
 
+  constructor() {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (
+          document.visibilityState === 'visible' &&
+          this.shouldReconnect &&
+          (!this.socket || this.socket.readyState === WebSocket.CLOSED)
+        ) {
+          this.reconnectAttempts = 0;
+          this.openSocket();
+        }
+      });
+    }
+  }
+
   getStatus(): WsStatus {
     return this.status;
   }

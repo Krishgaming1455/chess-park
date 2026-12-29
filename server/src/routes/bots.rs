@@ -318,7 +318,14 @@ mod tests {
 
     #[tokio::test]
     async fn patricia_binary_returns_legal_move_when_present() {
-        let path = "/home/dr_abhishek/Patricia/engine/patricia";
+        let path = std::env::var("PATRICIA_BIN").ok().or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| format!("{h}/Patricia/engine/patricia"))
+        });
+        let Some(ref path) = path else {
+            return;
+        };
         if !Path::new(path).is_file() {
             return;
         }

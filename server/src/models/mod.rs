@@ -43,6 +43,8 @@ pub struct SessionRow {
     pub rotated_at: String,
     pub expires_at: String,
     pub last_used_at: String,
+    pub prev_token_hash: Option<String>,
+    pub prev_token_expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

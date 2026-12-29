@@ -29,9 +29,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if args.get(1).map(String::as_str) == Some("--reset-password") {
-        let (Some(username), Some(new_password)) = (args.get(2), args.get(3)) else {
-            eprintln!("Usage: chess-park-server --reset-password <username> <new_password>");
+        let Some(username) = args.get(2) else {
+            eprintln!("Usage: chess-park-server --reset-password <username> [new_password (or pass via stdin)]");
             std::process::exit(2);
+        };
+        let new_password = match args.get(3) {
+            Some(pw) => pw.clone(),
+            None => {
+                use std::io::Write;
+                eprint!("New password for '{username}': ");
+                let _ = std::io::stderr().flush();
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                line.trim_end_matches(&['\r', '\n'][..]).to_string()
+            }
         };
         if new_password.len() < 8 || new_password.len() > 128 {
             eprintln!("Password must be between 8 and 128 characters.");
@@ -40,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let config = Config::from_env()?;
         let pool = init_pool(&config.database_url).await?;
         let sem = Arc::new(Semaphore::new(2));
-        let hash = hash_password(&sem, new_password.clone()).await?;
+        let hash = hash_password(&sem, new_password).await?;
         let res = sqlx::query(
             "UPDATE users SET password_hash = ?, is_claimed = 1 WHERE username = ?",
         )
@@ -52,7 +63,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("User '{username}' not found.");
             std::process::exit(1);
         }
-        println!("Password updated for '{username}'.");
+        sqlx::query(
+            "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)",
+        )
+        .bind(username)
+        .execute(&pool)
+        .await?;
+        println!("Password updated and all existing sessions revoked for '{username}'.");
         return Ok(());
     }
 
@@ -168,8 +185,8 @@ async fn import_lichess_puzzles_csv(
         let opp_to = if moves[0].len() >= 4 { Some(&moves[0][2..4]) } else { None };
         let res = sqlx::query(
             "INSERT OR IGNORE INTO community_puzzles
-             (fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, created_at, rating, themes)
-             VALUES (?, ?, ?, 1, '?', '?', ?, ?, 'blunder', '', ?, ?, ?, ?, ?)",
+             (fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, created_at, rating, themes, source)
+             VALUES (?, ?, ?, 1, '?', '?', ?, ?, 'blunder', '', ?, ?, ?, ?, ?, 'imported')",
         )
         .bind(&canonical_fen)
         .bind(color)

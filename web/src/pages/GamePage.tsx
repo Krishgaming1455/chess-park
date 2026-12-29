@@ -124,8 +124,10 @@ export function GamePage() {
   const chatOpenRef = useRef(chatOpen);
   chatOpenRef.current = chatOpen;
 
+  const userId = user?.id;
+
   useEffect(() => {
-    if (!gameId) return;
+    if (!gameId || !userId) return;
     setGame(null);
     setFlipped(false);
     setWsError(null);
@@ -405,7 +407,7 @@ export function GamePage() {
       unsubMsg();
       unsubStatus();
     };
-  }, [gameId, navigate]);
+  }, [gameId, userId, navigate]);
 
   // Smooth client-side clock countdown synced to server timestamps
   const gameStatus = game?.status;
@@ -1210,7 +1212,8 @@ export function GamePage() {
             </div>
           )}
 
-          {/* Collapsible In-Game Chat */}
+          {/* Collapsible In-Game Chat (players only) */}
+          {isPlayer && (
           <div className="order-5 lg:order-6 border-t border-border-subtle pt-3">
             <button
               type="button"
@@ -1303,6 +1306,7 @@ export function GamePage() {
               </div>
             )}
           </div>
+          )}
         </div>
       </div>
 

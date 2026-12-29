@@ -1,8 +1,12 @@
-use crate::{middleware::client_ip::ClientIp, models::AppError, AppState};
+use crate::{
+    auth::session::require_session_user, middleware::client_ip::ClientIp, models::AppError,
+    AppState,
+};
 use axum::{
     extract::{Query, State},
     Json,
 };
+use axum_extra::extract::cookie::CookieJar;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use shakmaty::{fen::Fen, san::SanPlus, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, Position};
@@ -15,7 +19,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const MAX_COMMUNITY_PUZZLES: i64 = 250_000;
+const MAX_USER_PUZZLES: i64 = 5_000;
 const MAX_BATCH_SUBMIT: usize = 50;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const RATE_MAX_REQS: u32 = 20;
@@ -126,8 +130,10 @@ fn sanitize_refutation(raw: &str) -> String {
 pub async fn contribute_community_puzzles(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    jar: CookieJar,
     Json(req): Json<ContributePuzzlesRequest>,
 ) -> Result<Json<ContributePuzzlesResponse>, AppError> {
+    let _ = require_session_user(&state, &jar).await?;
     check_submit_rate_limit(ip).await?;
     if req.puzzles.len() > MAX_BATCH_SUBMIT {
         return Err(AppError::bad_request(
@@ -157,6 +163,9 @@ pub async fn contribute_community_puzzles(
         let Ok(pos) = parsed_fen.into_position::<Chess>(CastlingMode::Standard) else {
             continue;
         };
+        if pos.is_game_over() {
+            continue;
+        }
         let color = if pos.turn() == Color::White { "w" } else { "b" };
         let Ok(played_uci_parsed) = item.played_uci.parse::<UciMove>() else {
             continue;
@@ -173,11 +182,23 @@ pub async fn contribute_community_puzzles(
 
         let mut p1 = pos.clone();
         let played_san = SanPlus::from_move_and_play_unchecked(&mut p1, played_mv).to_string();
+        // A move that delivers checkmate can never be a blunder, miss, mistake, or inaccuracy
+        if p1.is_checkmate() {
+            continue;
+        }
         let mut p2 = pos.clone();
         let best_san = SanPlus::from_move_and_play_unchecked(&mut p2, best_mv).to_string();
         let canonical_fen = Fen::from_position(&pos, EnPassantMode::Legal).to_string();
         let move_number = item.move_number.clamp(1, 300);
         let refutation = sanitize_refutation(&item.refutation_line);
+        if let Some(first_tok) = refutation.split_whitespace().next() {
+            let Ok(san_plus) = first_tok.parse::<SanPlus>() else {
+                continue;
+            };
+            if san_plus.san.to_move(&p1).is_err() {
+                continue;
+            }
+        }
         let opp_from = item
             .opp_last_from
             .as_deref()
@@ -191,8 +212,8 @@ pub async fn contribute_community_puzzles(
 
         let res = sqlx::query(
             "INSERT OR IGNORE INTO community_puzzles
-             (fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, created_at, source)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'user')",
         )
         .bind(&canonical_fen)
         .bind(color)
@@ -215,14 +236,15 @@ pub async fn contribute_community_puzzles(
         }
     }
 
-    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM community_puzzles")
-        .fetch_one(&state.pool)
-        .await?;
+    let user_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM community_puzzles WHERE source = 'user'")
+            .fetch_one(&state.pool)
+            .await?;
 
-    if total_count > MAX_COMMUNITY_PUZZLES {
-        let excess = total_count - MAX_COMMUNITY_PUZZLES;
+    if user_count > MAX_USER_PUZZLES {
+        let excess = user_count - MAX_USER_PUZZLES;
         sqlx::query(
-            "DELETE FROM community_puzzles WHERE id IN (SELECT id FROM community_puzzles ORDER BY id ASC LIMIT ?)",
+            "DELETE FROM community_puzzles WHERE id IN (SELECT id FROM community_puzzles WHERE source = 'user' ORDER BY id ASC LIMIT ?)",
         )
         .bind(excess)
         .execute(&state.pool)

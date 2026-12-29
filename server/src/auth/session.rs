@@ -16,6 +16,58 @@ use uuid::Uuid;
 
 pub const SESSION_COOKIE_NAME: &str = "cp_session";
 const TOKEN_ROTATION_HOURS: i64 = 24;
+const PREV_TOKEN_GRACE_MINUTES: i64 = 5;
+static DUMMY_ARGON2_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+
+async fn dummy_argon2_hash(state: &AppState) -> String {
+    DUMMY_ARGON2_HASH
+        .get_or_init(|| async {
+            let random_secret = generate_raw_token();
+            hash_password(&state.hash_semaphore, random_secret)
+                .await
+                .unwrap_or_default()
+        })
+        .await
+        .clone()
+}
+
+const GUEST_RATE_WINDOW: StdDuration = StdDuration::from_secs(60);
+const GUEST_RATE_MAX: u32 = 30;
+const LOGIN_RATE_WINDOW: StdDuration = StdDuration::from_secs(60);
+const LOGIN_RATE_MAX_IP: u32 = 15;
+const LOGIN_RATE_MAX_IP_USER: u32 = 8;
+
+async fn check_bucket_limit(
+    lock: &std::sync::OnceLock<tokio::sync::Mutex<std::collections::HashMap<String, (Instant, u32)>>>,
+    key: String,
+    window: StdDuration,
+    max_reqs: u32,
+    err_msg: &'static str,
+) -> Result<(), AppError> {
+    let mutex = lock.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = mutex.lock().await;
+    let now = Instant::now();
+    if map.len() > 2048 {
+        map.retain(|_, (started, _)| now.duration_since(*started) < window);
+    }
+    let entry = map.entry(key).or_insert((now, 0));
+    if now.duration_since(entry.0) >= window {
+        *entry = (now, 1);
+        return Ok(());
+    }
+    if entry.1 >= max_reqs {
+        return Err(AppError::too_many_requests("RATE_LIMITED", err_msg));
+    }
+    entry.1 += 1;
+    Ok(())
+}
+
+static GUEST_LIMITS: std::sync::OnceLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, (Instant, u32)>>,
+> = std::sync::OnceLock::new();
+static LOGIN_LIMITS: std::sync::OnceLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, (Instant, u32)>>,
+> = std::sync::OnceLock::new();
 
 const ADJECTIVES: &[&str] = &[
     "Swift", "Bold", "Calm", "Keen", "Wise", "Brave", "Sharp", "Noble", "Quick", "Quiet",
@@ -121,17 +173,27 @@ pub async fn get_or_create_guest(
             let updated_jar = if needs_rotation {
                 let new_raw = generate_raw_token();
                 let new_hash = hash_token(&new_raw);
-                sqlx::query(
-                    "UPDATE sessions SET token_hash = ?, rotated_at = ?, expires_at = ?, last_used_at = ? WHERE id = ?",
+                let prev_expires = (now + Duration::minutes(PREV_TOKEN_GRACE_MINUTES)).to_rfc3339();
+                // Atomic CAS: only one concurrent request rotates the token; old token stays valid for 5m grace
+                let res = sqlx::query(
+                    "UPDATE sessions
+                     SET prev_token_hash = token_hash, prev_token_expires_at = ?, token_hash = ?, rotated_at = ?, expires_at = ?, last_used_at = ?
+                     WHERE id = ? AND token_hash = ?",
                 )
+                .bind(&prev_expires)
                 .bind(&new_hash)
                 .bind(&now_str)
                 .bind(&new_expires)
                 .bind(&now_str)
                 .bind(&session.id)
+                .bind(&token_hash)
                 .execute(&state.pool)
                 .await?;
-                jar.add(build_session_cookie(new_raw, &state.config))
+                if res.rows_affected() == 1 {
+                    jar.add(build_session_cookie(new_raw, &state.config))
+                } else {
+                    jar
+                }
             } else {
                 sqlx::query("UPDATE sessions SET expires_at = ?, last_used_at = ? WHERE id = ?")
                     .bind(&new_expires)
@@ -153,6 +215,16 @@ pub async fn get_or_create_guest(
             return Ok((user, updated_jar));
         }
     }
+
+    // Rate-limit new guest creation per IP to prevent database flooding
+    check_bucket_limit(
+        &GUEST_LIMITS,
+        format!("guest:{ip_str}"),
+        GUEST_RATE_WINDOW,
+        GUEST_RATE_MAX,
+        "Too many new guest sessions from this IP; please wait a minute",
+    )
+    .await?;
 
     // Create a new guest user + session
     let user = create_guest_user(&state.pool, &ip_str, user_agent, &now_str).await?;
@@ -289,30 +361,55 @@ pub async fn login_account(
         ));
     }
 
+    let ip_key = format!("ip:{client_ip}");
+    let ip_user_key = format!("ipu:{client_ip}:{}", trimmed.to_ascii_lowercase());
+    check_bucket_limit(
+        &LOGIN_LIMITS,
+        ip_key,
+        LOGIN_RATE_WINDOW,
+        LOGIN_RATE_MAX_IP,
+        "Too many login attempts; please wait a minute",
+    )
+    .await?;
+    check_bucket_limit(
+        &LOGIN_LIMITS,
+        ip_user_key,
+        LOGIN_RATE_WINDOW,
+        LOGIN_RATE_MAX_IP_USER,
+        "Too many login attempts for this username; please wait a minute",
+    )
+    .await?;
+
     let user_opt: Option<UserRow> =
         sqlx::query_as("SELECT * FROM users WHERE username = ? COLLATE NOCASE")
             .bind(trimmed)
             .fetch_optional(&state.pool)
             .await?;
 
-    let user = user_opt.ok_or_else(|| {
-        AppError::unauthorized("INVALID_CREDENTIALS", "Invalid username or password")
-    })?;
+    // Always run Argon2 verification and return the same error to prevent username enumeration
+    let Some(user) = user_opt else {
+        let dummy = dummy_argon2_hash(state).await;
+        if !dummy.is_empty() {
+            let _ = verify_password(&state.hash_semaphore, password.to_string(), dummy).await;
+        }
+        return Err(AppError::unauthorized(
+            "INVALID_CREDENTIALS",
+            "Invalid username or password",
+        ));
+    };
 
-    if user.is_claimed == 0 {
+    if user.is_claimed == 0 || user.password_hash.is_none() {
+        let dummy = dummy_argon2_hash(state).await;
+        if !dummy.is_empty() {
+            let _ = verify_password(&state.hash_semaphore, password.to_string(), dummy).await;
+        }
         return Err(AppError::unauthorized(
             "INVALID_CREDENTIALS",
             "Invalid username or password",
         ));
     }
 
-    let stored_hash = user.password_hash.clone().ok_or_else(|| {
-        AppError::unauthorized(
-            "NO_PASSWORD_SET",
-            "This claimed account does not have a password configured",
-        )
-    })?;
-
+    let stored_hash = user.password_hash.clone().unwrap();
     let valid = verify_password(&state.hash_semaphore, password.to_string(), stored_hash).await?;
     if !valid {
         return Err(AppError::unauthorized(
@@ -374,11 +471,17 @@ async fn find_valid_session(
     token_hash: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<(SessionRow, UserRow)>, AppError> {
-    let session_opt: Option<SessionRow> =
-        sqlx::query_as("SELECT * FROM sessions WHERE token_hash = ?")
-            .bind(token_hash)
-            .fetch_optional(pool)
-            .await?;
+    let now_str = now.to_rfc3339();
+    let session_opt: Option<SessionRow> = sqlx::query_as(
+        "SELECT * FROM sessions
+         WHERE token_hash = ?
+            OR (prev_token_hash = ? AND prev_token_expires_at IS NOT NULL AND prev_token_expires_at > ?)",
+    )
+    .bind(token_hash)
+    .bind(token_hash)
+    .bind(&now_str)
+    .fetch_optional(pool)
+    .await?;
 
     let Some(session) = session_opt else {
         return Ok(None);

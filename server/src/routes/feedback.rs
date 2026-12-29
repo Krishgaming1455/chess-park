@@ -119,9 +119,10 @@ pub async fn list_feedback(
     jar: CookieJar,
     Query(query): Query<ListFeedbackQuery>,
 ) -> Result<Json<Vec<FeedbackItem>>, AppError> {
-    let _user = require_session_user(&state, &jar).await?;
-    let rows: Vec<FeedbackRow> = match query.status.as_deref() {
-        Some("open") | Some("resolved") => {
+    let (_session, user) = require_session_user(&state, &jar).await?;
+    let is_admin = state.config.is_admin_username(&user.username);
+    let rows: Vec<FeedbackRow> = match (is_admin, query.status.as_deref()) {
+        (true, Some("open")) | (true, Some("resolved")) => {
             sqlx::query_as::<_, FeedbackRow>(
                 "SELECT * FROM feedback_items WHERE status = ? ORDER BY created_at DESC LIMIT 100",
             )
@@ -129,10 +130,27 @@ pub async fn list_feedback(
             .fetch_all(&state.pool)
             .await?
         }
-        _ => {
+        (true, _) => {
             sqlx::query_as::<_, FeedbackRow>(
                 "SELECT * FROM feedback_items ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 100",
             )
+            .fetch_all(&state.pool)
+            .await?
+        }
+        (false, Some("open")) | (false, Some("resolved")) => {
+            sqlx::query_as::<_, FeedbackRow>(
+                "SELECT * FROM feedback_items WHERE user_id = ? AND status = ? ORDER BY created_at DESC LIMIT 100",
+            )
+            .bind(&user.id)
+            .bind(query.status.as_deref().unwrap())
+            .fetch_all(&state.pool)
+            .await?
+        }
+        (false, _) => {
+            sqlx::query_as::<_, FeedbackRow>(
+                "SELECT * FROM feedback_items WHERE user_id = ? ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 100",
+            )
+            .bind(&user.id)
             .fetch_all(&state.pool)
             .await?
         }
@@ -275,13 +293,22 @@ pub async fn get_feedback_image(
     jar: CookieJar,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    let _user = require_session_user(&state, &jar).await?;
-    let image_path: Option<String> =
-        sqlx::query_scalar("SELECT image_path FROM feedback_items WHERE id = ?")
+    let (_session, user) = require_session_user(&state, &jar).await?;
+    let is_admin = state.config.is_admin_username(&user.username);
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT user_id, image_path FROM feedback_items WHERE id = ?")
             .bind(&id)
             .fetch_optional(&state.pool)
-            .await?
-            .flatten();
+            .await?;
+
+    let (owner_id, image_path) =
+        row.ok_or_else(|| AppError::not_found("NOT_FOUND", "Feedback image not found"))?;
+    if !is_admin && owner_id != user.id {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "You can only view screenshots on your own feedback items",
+        ));
+    }
 
     let fname = image_path
         .ok_or_else(|| AppError::not_found("NOT_FOUND", "Feedback image not found"))?;
@@ -312,7 +339,13 @@ pub async fn resolve_feedback(
     Path(id): Path<String>,
     body: Option<Json<ResolveRequest>>,
 ) -> Result<Json<FeedbackItem>, AppError> {
-    let _user = require_session_user(&state, &jar).await?;
+    let (_session, user) = require_session_user(&state, &jar).await?;
+    if !state.config.is_admin_username(&user.username) {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Only admins can resolve feedback items",
+        ));
+    }
     let now = Utc::now().to_rfc3339();
     let note = body
         .and_then(|b| b.0.note)
@@ -345,7 +378,13 @@ pub async fn reopen_feedback(
     jar: CookieJar,
     Path(id): Path<String>,
 ) -> Result<Json<FeedbackItem>, AppError> {
-    let _user = require_session_user(&state, &jar).await?;
+    let (_session, user) = require_session_user(&state, &jar).await?;
+    if !state.config.is_admin_username(&user.username) {
+        return Err(AppError::forbidden(
+            "FORBIDDEN",
+            "Only admins can reopen feedback items",
+        ));
+    }
     let res = sqlx::query(
         "UPDATE feedback_items SET status = 'open', resolved_at = NULL WHERE id = ?",
     )

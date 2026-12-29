@@ -1,17 +1,22 @@
 pub mod auth;
 pub mod bots;
+pub mod feedback;
 pub mod friends;
 pub mod health;
 pub mod tournaments;
 pub mod trainer;
 pub mod tts;
 
-use crate::{middleware::origin::origin_check, models::AppError, AppState};
+use crate::{
+    middleware::{client_ip::ClientIp, origin::origin_check},
+    models::AppError,
+    AppState,
+};
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     handler::Handler,
-    http::{header, Method, StatusCode},
-    middleware,
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Router,
@@ -79,7 +84,22 @@ pub fn build_router(state: AppState) -> Router {
                 trainer::contribute_community_puzzles.layer(DefaultBodyLimit::max(64 * 1024)),
             ),
         )
+        .route(
+            "/feedback",
+            get(feedback::list_feedback)
+                .post(feedback::create_feedback.layer(DefaultBodyLimit::max(3 * 1024 * 1024))),
+        )
+        .route("/feedback/:id/image", get(feedback::get_feedback_image))
+        .route("/feedback/:id/resolve", post(feedback::resolve_feedback))
+        .route("/feedback/:id/reopen", post(feedback::reopen_feedback))
         .merge(crate::game::router())
+        .layer(middleware::from_fn_with_state(state.clone(), api_rate_limit))
+        .layer(axum::Extension(std::sync::Arc::new(
+            tokio::sync::Mutex::new(std::collections::HashMap::<
+                std::net::IpAddr,
+                (std::time::Instant, u32),
+            >::new()),
+        )))
         .fallback(api_not_found);
 
     Router::new()
@@ -87,8 +107,67 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1", api_routes)
         .fallback(static_or_spa_fallback)
         .layer(middleware::from_fn_with_state(state.clone(), origin_check))
+        .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.entry(header::X_CONTENT_TYPE_OPTIONS).or_insert(HeaderValue::from_static("nosniff"));
+    headers.entry(header::REFERRER_POLICY).or_insert(HeaderValue::from_static("no-referrer"));
+    headers.entry(header::X_FRAME_OPTIONS).or_insert(HeaderValue::from_static("DENY"));
+    // Report-only so WASM engines, QR canvas, inline styles, and Chess.com/Lichess imports are never broken
+    headers
+        .entry(header::HeaderName::from_static("content-security-policy-report-only"))
+        .or_insert(HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' ws: wss: https://api.chess.com https://lichess.org https://explorer.lichess.ovh; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ));
+    res
+}
+
+type ApiRateLimitMap = std::sync::Arc<
+    tokio::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+>;
+
+async fn api_rate_limit(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    axum::Extension(limiter): axum::Extension<ApiRateLimitMap>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    let max_rps = (state.config.rate_limit_rps.saturating_mul(3)).max(60);
+    let window = std::time::Duration::from_secs(1);
+    let allowed = {
+        let mut map = limiter.lock().await;
+        let now = std::time::Instant::now();
+        if map.len() > 2048 {
+            map.retain(|_, (started, _)| now.duration_since(*started) < window);
+        }
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 1);
+            true
+        } else if entry.1 >= max_rps {
+            false
+        } else {
+            entry.1 += 1;
+            true
+        }
+    };
+    if !allowed {
+        return AppError::too_many_requests(
+            "RATE_LIMITED",
+            "Too many requests; please slow down",
+        )
+        .into_response();
+    }
+    next.run(req).await
 }
 
 async fn api_not_found() -> impl IntoResponse {

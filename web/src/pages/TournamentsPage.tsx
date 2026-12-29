@@ -261,6 +261,11 @@ export function TournamentsPage() {
     };
 
     fetchBotState();
+    if (!user?.id) {
+      return () => {
+        cancelled = true;
+      };
+    }
     wsClient.connect();
     wsClient.send({ type: 'lobby:subscribe' });
     const unsubStatus = wsClient.onStatusChange((status) => {
@@ -282,7 +287,7 @@ export function TournamentsPage() {
       unsubStatus();
       unsub();
     };
-  }, [id, watchingBotMatch]);
+  }, [id, watchingBotMatch, user?.id]);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();

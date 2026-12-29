@@ -125,7 +125,10 @@ export function HomePage() {
     void loadLobby();
   }, [loadLobby]);
 
+  const userId = user?.id;
+
   useEffect(() => {
+    if (!userId) return;
     wsClient.connect();
     const sendSub = () => wsClient.send({ type: 'lobby:subscribe' });
 
@@ -173,7 +176,7 @@ export function HomePage() {
       unsubMsg();
       unsubStatus();
     };
-  }, [navigate, user]);
+  }, [userId]);
 
   const handleQuickPlay = async (tc: TimeControl) => {
     setActionError(null);

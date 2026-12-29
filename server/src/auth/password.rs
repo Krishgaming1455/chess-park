@@ -20,12 +20,15 @@ pub async fn hash_password(
     semaphore: &Arc<Semaphore>,
     password: String,
 ) -> Result<String, AppError> {
-    let _permit = semaphore
-        .acquire()
+    let permit = semaphore
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|e| AppError::Internal(format!("hash semaphore closed: {e}")))?;
 
     tokio::task::spawn_blocking(move || {
+        // Hold permit until blocking Argon2 work finishes even if caller cancels the HTTP request
+        let _permit = permit;
         let argon2 = build_argon2()?;
         let salt = SaltString::generate(&mut OsRng);
         argon2
@@ -42,12 +45,14 @@ pub async fn verify_password(
     password: String,
     password_hash: String,
 ) -> Result<bool, AppError> {
-    let _permit = semaphore
-        .acquire()
+    let permit = semaphore
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|e| AppError::Internal(format!("hash semaphore closed: {e}")))?;
 
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let parsed = PasswordHash::new(&password_hash)
             .map_err(|e| AppError::Internal(format!("invalid stored password hash: {e}")))?;
         let argon2 = build_argon2()?;

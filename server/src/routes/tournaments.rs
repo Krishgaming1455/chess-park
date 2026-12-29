@@ -456,8 +456,8 @@ pub async fn submit_bot_match_result(
 ) -> Result<Json<TournamentDetail>, AppError> {
     let (_, user) = require_session_user(&state, &jar).await?;
     let _guard = acquire_tournament_lock(&tournament_id).await;
-    let row: Option<(Option<String>, Option<String>, i64, String)> = sqlx::query_as(
-        "SELECT white_id, black_id, is_bot_match, status
+    let row: Option<(Option<String>, Option<String>, i64, Option<i64>, String)> = sqlx::query_as(
+        "SELECT white_id, black_id, is_bot_match, bot_level, status
          FROM tournament_matches
          WHERE id = ? AND tournament_id = ?",
     )
@@ -466,7 +466,7 @@ pub async fn submit_bot_match_result(
     .fetch_optional(&state.pool)
     .await?;
 
-    let (white_id, black_id, is_bot_match, status) =
+    let (white_id, black_id, is_bot_match, match_bot_level, status) =
         row.ok_or_else(|| AppError::not_found("NOT_FOUND", "Tournament match not found"))?;
     if is_bot_match == 0 {
         return Err(AppError::bad_request(
@@ -501,12 +501,26 @@ pub async fn submit_bot_match_result(
         }
     };
 
-    let validated_game_id: Option<String> = if let Some(ref gid) = req.game_id {
+    let Some(ref gid) = req.game_id else {
+        return Err(AppError::bad_request(
+            "GAME_ID_REQUIRED",
+            "A valid saved bot gameId is required to report a tournament bot match result",
+        ));
+    };
+    let validated_game_id: Option<String> = {
         let player_is_white = white_id.as_deref() == Some(user.id.as_str());
         let side_cond = if player_is_white {
             "white_id = ?"
         } else {
             "black_id = ?"
+        };
+        let expected_bot_level: i64 = match match_bot_level {
+            Some(lvl) => lvl,
+            None => sqlx::query_scalar("SELECT bot_level FROM tournaments WHERE id = ?")
+                .bind(&tournament_id)
+                .fetch_optional(&state.pool)
+                .await?
+                .unwrap_or(0),
         };
         let query_sql = format!(
             "SELECT g.id FROM games g
@@ -514,6 +528,7 @@ pub async fn submit_bot_match_result(
                AND g.opponent_type = 'bot'
                AND g.{side_cond}
                AND g.result = ?
+               AND (? <= 0 OR g.bot_level = ?)
                AND NOT EXISTS (
                    SELECT 1 FROM tournament_matches tm
                    WHERE tm.game_id = g.id AND tm.id != ?
@@ -523,6 +538,8 @@ pub async fn submit_bot_match_result(
             .bind(gid)
             .bind(&user.id)
             .bind(result)
+            .bind(expected_bot_level)
+            .bind(expected_bot_level)
             .bind(&match_id)
             .fetch_optional(&state.pool)
             .await?;
@@ -533,8 +550,6 @@ pub async fn submit_bot_match_result(
             ));
         };
         Some(valid_gid)
-    } else {
-        None
     };
 
     let mut tx = state.pool.begin().await?;

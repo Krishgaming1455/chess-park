@@ -32,6 +32,7 @@ pub struct Config {
     pub patricia_bin: Option<String>,
     pub edge_tts_bin: Option<String>,
     pub tts_cache_dir: String,
+    pub admin_usernames: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -139,30 +140,50 @@ impl Config {
         }
 
         let static_dir = env_str("STATIC_DIR", "web/dist");
+        let home_dir = env::var("HOME").ok();
         let patricia_bin = {
             let configured = env_str("PATRICIA_BIN", "");
+            let home_candidate = home_dir
+                .as_deref()
+                .map(|h| format!("{h}/Patricia/engine/patricia"));
             if !configured.is_empty() {
                 Some(configured)
             } else if std::path::Path::new("/opt/chess-park/engines/patricia").is_file() {
                 Some("/opt/chess-park/engines/patricia".to_string())
-            } else if std::path::Path::new("/home/dr_abhishek/Patricia/engine/patricia").is_file() {
-                Some("/home/dr_abhishek/Patricia/engine/patricia".to_string())
+            } else if let Some(ref p) = home_candidate {
+                if std::path::Path::new(p).is_file() {
+                    Some(p.clone())
+                } else {
+                    None
+                }
             } else {
                 None
             }
         };
         let edge_tts_bin = {
             let configured = env_str("EDGE_TTS_BIN", "");
+            let home_candidate = home_dir
+                .as_deref()
+                .map(|h| format!("{h}/.local/bin/edge-tts"));
             if !configured.is_empty() {
                 Some(configured)
             } else if std::path::Path::new("/opt/chess-park/tts-venv/bin/edge-tts").is_file() {
                 Some("/opt/chess-park/tts-venv/bin/edge-tts".to_string())
-            } else if std::path::Path::new("/home/dr_abhishek/.local/bin/edge-tts").is_file() {
-                Some("/home/dr_abhishek/.local/bin/edge-tts".to_string())
+            } else if let Some(ref p) = home_candidate {
+                if std::path::Path::new(p).is_file() {
+                    Some(p.clone())
+                } else {
+                    None
+                }
             } else {
                 None
             }
         };
+        let admin_usernames: Vec<String> = env_str("ADMIN_USERNAMES", "")
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         let tts_cache_dir = {
             let configured = env_str("TTS_CACHE_DIR", "");
             if !configured.is_empty() {
@@ -198,7 +219,13 @@ impl Config {
             patricia_bin,
             edge_tts_bin,
             tts_cache_dir,
+            admin_usernames,
         })
+    }
+
+    pub fn is_admin_username(&self, username: &str) -> bool {
+        let lower = username.trim().to_ascii_lowercase();
+        !lower.is_empty() && self.admin_usernames.iter().any(|a| a == &lower)
     }
 
     pub fn is_development(&self) -> bool {
@@ -243,6 +270,7 @@ impl Config {
             patricia_bin: None,
             edge_tts_bin: None,
             tts_cache_dir: "/tmp/chess-park-tts-cache".to_string(),
+            admin_usernames: Vec::new(),
         }
     }
 }

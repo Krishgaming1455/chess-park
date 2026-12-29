@@ -462,6 +462,53 @@ async fn save_bot_game(
         validate_bot_moves_with_fen(req.initial_fen.as_deref(), &req.moves, spec.base_ms)
             .map_err(|reason| AppError::bad_request("ILLEGAL_MOVE", reason))?;
 
+    // Verify claimed terminal outcomes against the actual final board position
+    if let Ok(final_pos) = crate::game::chess_logic::GamePosition::from_fen(&final_fen) {
+        match req.termination.as_str() {
+            "checkmate" => {
+                if !final_pos.is_checkmate() {
+                    return Err(AppError::bad_request(
+                        "INVALID_TERMINATION",
+                        "Final position is not checkmate",
+                    ));
+                }
+                let expected = match final_pos.turn() {
+                    shakmaty::Color::White => "0-1",
+                    shakmaty::Color::Black => "1-0",
+                };
+                if req.result != expected {
+                    return Err(AppError::bad_request(
+                        "INVALID_RESULT",
+                        "Result does not match checkmated side",
+                    ));
+                }
+            }
+            "stalemate" => {
+                if !final_pos.is_stalemate() {
+                    return Err(AppError::bad_request(
+                        "INVALID_TERMINATION",
+                        "Final position is not stalemate",
+                    ));
+                }
+                if req.result != "1/2-1/2" {
+                    return Err(AppError::bad_request(
+                        "INVALID_RESULT",
+                        "Stalemate must be a draw",
+                    ));
+                }
+            }
+            "insufficient_material" => {
+                if req.result != "1/2-1/2" {
+                    return Err(AppError::bad_request(
+                        "INVALID_RESULT",
+                        "Insufficient material must be a draw",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     let bot_name = format!("Stockfish Lv.{}", req.bot_level);
     let (white_id, black_id, white_name, black_name) = if req.player_color == "white" {
         (Some(user.id.as_str()), None, user.username.as_str(), bot_name.as_str())
@@ -633,6 +680,7 @@ async fn get_public_profile(
              WHERE status IN ('completed', 'aborted')
                AND (white_id = ? OR black_id = ?)
                AND (opponent_type != 'bot' OR is_shared = 1)
+               AND (is_public = 1 OR is_shared = 1)
              ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ?",
         )
         .bind(&user.id)

@@ -1,20 +1,99 @@
-use crate::{models::AppError, AppState};
+use crate::{
+    auth::session::require_session_user, middleware::client_ip::ClientIp, models::AppError,
+    AppState,
+};
 use axum::{
     extract::{Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use axum_extra::extract::cookie::CookieJar;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::Path, process::Stdio, sync::OnceLock, time::Duration};
-use tokio::{fs, process::Command, sync::Semaphore};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::Path,
+    process::Stdio,
+    sync::OnceLock,
+    time::{Duration, Instant, SystemTime},
+};
+use tokio::{
+    fs,
+    process::Command,
+    sync::{Mutex, Semaphore},
+};
 use uuid::Uuid;
 
+const TTS_RATE_WINDOW: Duration = Duration::from_secs(60);
+const TTS_RATE_MAX: u32 = 25;
+const TTS_MAX_CACHE_FILES: usize = 200;
+const TTS_MAX_CACHE_BYTES: u64 = 30 * 1024 * 1024;
+
 static TTS_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+static TTS_RATE_LIMITS: OnceLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> = OnceLock::new();
 
 fn tts_semaphore() -> &'static Semaphore {
     TTS_SEMAPHORE.get_or_init(|| Semaphore::new(2))
+}
+
+async fn check_tts_rate_limit(ip: IpAddr) -> Result<(), AppError> {
+    let lock = TTS_RATE_LIMITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = lock.lock().await;
+    let now = Instant::now();
+    if map.len() > 1024 {
+        map.retain(|_, (started, _)| now.duration_since(*started) < TTS_RATE_WINDOW);
+    }
+    let entry = map.entry(ip).or_insert((now, 0));
+    if now.duration_since(entry.0) >= TTS_RATE_WINDOW {
+        *entry = (now, 1);
+        return Ok(());
+    }
+    if entry.1 >= TTS_RATE_MAX {
+        return Err(AppError::too_many_requests(
+            "RATE_LIMITED",
+            "Too many voice requests; please wait a minute",
+        ));
+    }
+    entry.1 += 1;
+    Ok(())
+}
+
+async fn prune_tts_cache(cache_dir: &Path) {
+    let Ok(mut rd) = fs::read_dir(cache_dir).await else {
+        return;
+    };
+    let mut entries: Vec<(std::path::PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("mp3") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata().await {
+            if meta.is_file() {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                entries.push((path, len, modified));
+            }
+        }
+    }
+    if entries.len() <= TTS_MAX_CACHE_FILES && total_bytes <= TTS_MAX_CACHE_BYTES {
+        return;
+    }
+    entries.sort_by_key(|(_, _, m)| *m);
+    let mut count = entries.len();
+    for (path, len, _) in entries {
+        if count <= TTS_MAX_CACHE_FILES && total_bytes <= TTS_MAX_CACHE_BYTES {
+            break;
+        }
+        if fs::remove_file(&path).await.is_ok() {
+            count = count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -72,8 +151,13 @@ pub async fn get_voices(State(state): State<AppState>) -> Json<TtsVoicesResponse
 
 pub async fn synthesize(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    jar: CookieJar,
     Query(q): Query<TtsQuery>,
 ) -> Result<Response, AppError> {
+    let _ = require_session_user(&state, &jar).await?;
+    check_tts_rate_limit(ip).await?;
+
     let bin_path = state
         .config
         .edge_tts_bin
@@ -184,6 +268,7 @@ pub async fn synthesize(
     }
 
     let _ = fs::rename(&tmp_path, &cache_path).await;
+    prune_tts_cache(cache_dir).await;
     Ok(mp3_response(bytes))
 }
 

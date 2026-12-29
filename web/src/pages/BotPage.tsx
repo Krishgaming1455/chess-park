@@ -414,7 +414,7 @@ export function BotPage() {
           // Non-fatal: user can still inspect board or start a new game
         }
       }
-      if (tournamentId && tournamentMatchId) {
+      if (tournamentId && tournamentMatchId && savedId) {
         setSavingGame(true);
         try {
           await apiFetch(
@@ -423,7 +423,7 @@ export function BotPage() {
               method: 'POST',
               body: JSON.stringify({
                 result: finalResult,
-                gameId: savedId ?? null,
+                gameId: savedId,
               }),
             }
           );

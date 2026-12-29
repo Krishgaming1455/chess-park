@@ -383,15 +383,38 @@ async fn test_three_player_tournament_with_bot_bye_and_concurrency() {
             .or_else(|| bot_match["blackId"].as_str())
             .unwrap();
         let bot_cookie = &cookies.iter().find(|(id, _)| id == bot_human_id).unwrap().1;
-        let bot_res = if bot_match["whiteId"].is_string() { "1-0" } else { "0-1" };
+        let bot_is_white = bot_match["whiteId"].is_string();
+        let bot_res = if bot_is_white { "1-0" } else { "0-1" };
         let bot_mid = bot_match["id"].as_str().unwrap();
+        let bot_uri = format!("/api/v1/tournaments/{tid}/matches/{bot_mid}/bot-result");
+
+        // Omitting gameId on an active tournament bot match must be rejected (audit [05])
+        let (st_no_gid, _) = post_json(&app, &bot_uri, bot_cookie, json!({ "result": bot_res })).await;
+        assert_eq!(st_no_gid, StatusCode::BAD_REQUEST);
+
+        // Save a valid bot game owned by this player with the matching result
+        let (st_bot_save, saved_bot) = post_json(
+            &app,
+            "/api/v1/games/bot",
+            bot_cookie,
+            json!({
+                "playerColor": if bot_is_white { "white" } else { "black" },
+                "botLevel": 2,
+                "timeControl": "3+0",
+                "result": bot_res,
+                "termination": "resignation",
+                "moves": ["e2e4", "e7e5"]
+            }),
+        )
+        .await;
+        assert_eq!(st_bot_save, StatusCode::CREATED);
+        let bot_gid = saved_bot["gameId"].as_str().unwrap();
 
         // Fire two concurrent submissions + concurrent GETs to ensure locking prevents double points
-        let bot_uri = format!("/api/v1/tournaments/{tid}/matches/{bot_mid}/bot-result");
         let get_uri = format!("/api/v1/tournaments/{tid}");
         let (f1, f2, f3) = tokio::join!(
-            post_json(&app, &bot_uri, bot_cookie, json!({ "result": bot_res })),
-            post_json(&app, &bot_uri, bot_cookie, json!({ "result": bot_res })),
+            post_json(&app, &bot_uri, bot_cookie, json!({ "result": bot_res, "gameId": bot_gid })),
+            post_json(&app, &bot_uri, bot_cookie, json!({ "result": bot_res, "gameId": bot_gid })),
             get_json(&app, &get_uri, &c1),
         );
         assert_eq!(f1.0, StatusCode::OK);

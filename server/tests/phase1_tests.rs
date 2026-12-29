@@ -133,7 +133,31 @@ async fn test_guest_auth_and_token_rotation() {
     let user3 = read_json(res3).await;
     assert_eq!(user3["id"], user_id);
 
-    // 4. Old cookie is now invalid and creates a different guest
+    // 4. Old cookie still works during the 5-minute grace window (prevents concurrent-tab logout)
+    let res_grace = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/me")
+                .header(header::COOKIE, &cookie1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_grace.status(), StatusCode::OK);
+    let user_grace = read_json(res_grace).await;
+    assert_eq!(user_grace["id"], user_id);
+
+    // 5. Once the grace window expires, old cookie is invalid and creates a different guest
+    let expired_grace = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    sqlx::query("UPDATE sessions SET prev_token_expires_at = ? WHERE user_id = ?")
+        .bind(&expired_grace)
+        .bind(&user_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
     let res4 = app
         .oneshot(
             Request::builder()
