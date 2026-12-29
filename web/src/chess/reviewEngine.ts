@@ -1,10 +1,10 @@
 import { Chess } from 'chess.js';
-import { isBookPrefix, loadEcoDataset } from '../openings/ecoDataset';
+import { isBookPrefix, loadEcoDataset } from '../openings/ecoDataset.ts';
 import {
   StockfishAbortedError,
   StockfishWorker,
   type StockfishPvLine,
-} from '../workers/stockfishWorker';
+} from '../workers/stockfishWorker.ts';
 
 export type MoveClassification =
   | 'brilliant'

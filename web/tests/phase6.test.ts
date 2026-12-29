@@ -81,7 +81,7 @@ describe('ecoDataset', async () => {
 
     const sicilian = getStarterOpenings(dataset).find((s) => s.key === 'sicilian')!.opening;
     const pgn = exportOpeningPgn(sicilian, ['e4', 'c5']);
-    assert.match(pgn, /\[ECO "B20"\]/);
+    assert.match(pgn, new RegExp(`\\[ECO "${sicilian.eco}"\\]`));
     const imported = importPgn(pgn, dataset);
     assert.equal(imported.ok, true);
     if (imported.ok) {
@@ -211,8 +211,8 @@ describe('reviewEngine', () => {
 });
 
 describe('OPENING_TRAPS', () => {
-  it('contains 8 curated traps with valid metadata and keyTrapPly', () => {
-    assert.equal(OPENING_TRAPS.length, 8);
+  it('contains 12 curated traps with valid metadata and keyTrapPly', () => {
+    assert.equal(OPENING_TRAPS.length, 12);
     for (const trap of OPENING_TRAPS) {
       assert.ok(trap.id.length > 0);
       assert.ok(trap.name.length > 0);

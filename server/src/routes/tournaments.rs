@@ -192,6 +192,19 @@ pub async fn create_tournament(
     let rated = if spec.is_unlimited { false } else { req.rated };
     let bot_level = req.bot_level.unwrap_or(0).clamp(0, 10);
 
+    let open_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tournaments WHERE creator_id = ? AND status = 'open'",
+    )
+    .bind(&user.id)
+    .fetch_one(&state.pool)
+    .await?;
+    if open_count >= 5 {
+        return Err(AppError::too_many_requests(
+            "TOO_MANY_OPEN_TOURNAMENTS",
+            "You already have 5 open tournaments; start or delete one before creating another",
+        ));
+    }
+
     let id = Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
 

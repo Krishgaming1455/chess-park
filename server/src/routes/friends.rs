@@ -182,7 +182,18 @@ pub async fn send_friend_request(
                 ));
             }
             _ => {
-                // Allow re-requesting after a previous decline
+                // Enforce a 24-hour cooldown when re-requesting someone who declined you
+                if row.status == "declined" && row.requester_id == me.id {
+                    if let Ok(declined_at) = chrono::DateTime::parse_from_rfc3339(&row.updated_at) {
+                        let age = Utc::now().signed_duration_since(declined_at.with_timezone(&Utc));
+                        if age < chrono::Duration::hours(24) {
+                            return Err(AppError::too_many_requests(
+                                "REQUEST_COOLDOWN",
+                                "This user recently declined your request; please wait 24 hours before trying again",
+                            ));
+                        }
+                    }
+                }
                 sqlx::query("DELETE FROM friendships WHERE id = ?")
                     .bind(&row.id)
                     .execute(&state.pool)

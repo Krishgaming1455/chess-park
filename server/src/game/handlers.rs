@@ -218,10 +218,15 @@ async fn search_games_by_fen(
     let moves_like = format!("%\"fen\":\"{placement} %");
 
     let rows: Vec<GameRow> = sqlx::query_as(
-        "SELECT * FROM games
-         WHERE status IN ('completed', 'aborted')
-           AND (initial_fen LIKE ? OR moves_json LIKE ?)
-         ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 25",
+        "SELECT * FROM (
+             SELECT * FROM games
+             WHERE status IN ('completed', 'aborted')
+             ORDER BY COALESCE(ended_at, started_at) DESC
+             LIMIT 2000
+         ) recent
+         WHERE (recent.initial_fen LIKE ? OR recent.moves_json LIKE ?)
+         ORDER BY COALESCE(recent.ended_at, recent.started_at) DESC
+         LIMIT 25",
     )
     .bind(&initial_like)
     .bind(&moves_like)

@@ -285,56 +285,48 @@ pub async fn list_community_puzzles(
         .fetch_one(&state.pool)
         .await?;
 
-    let rows = match (phase_filter, theme_filter.as_deref()) {
-        (Some(ph), Some(th)) => {
-            sqlx::query(
-                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
-                 FROM community_puzzles WHERE phase = ? AND rating >= ? AND rating <= ? AND themes LIKE ? ORDER BY RANDOM() LIMIT ?",
-            )
-            .bind(ph)
-            .bind(min_rating)
-            .bind(max_rating)
-            .bind(th)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
+    let (min_id, max_id): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT MIN(id), MAX(id) FROM community_puzzles")
+            .fetch_one(&state.pool)
+            .await?;
+    let start_id = match (min_id, max_id) {
+        (Some(lo), Some(hi)) if hi > lo => {
+            use rand::Rng;
+            let span = (hi - lo + 1) as u64;
+            lo + (rand::thread_rng().gen::<u64>() % span) as i64
         }
-        (Some(ph), None) => {
-            sqlx::query(
-                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
-                 FROM community_puzzles WHERE phase = ? AND rating >= ? AND rating <= ? ORDER BY RANDOM() LIMIT ?",
-            )
-            .bind(ph)
-            .bind(min_rating)
-            .bind(max_rating)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-        (None, Some(th)) => {
-            sqlx::query(
-                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
-                 FROM community_puzzles WHERE rating >= ? AND rating <= ? AND themes LIKE ? ORDER BY RANDOM() LIMIT ?",
-            )
-            .bind(min_rating)
-            .bind(max_rating)
-            .bind(th)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-        (None, None) => {
-            sqlx::query(
-                "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
-                 FROM community_puzzles WHERE rating >= ? AND rating <= ? ORDER BY RANDOM() LIMIT ?",
-            )
-            .bind(min_rating)
-            .bind(max_rating)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
+        (Some(lo), _) => lo,
+        _ => 0,
     };
+
+    // Fast primary-key range scan from a random ID instead of sorting the entire table with ORDER BY RANDOM()
+    let mut rows = fetch_puzzles_from_id(
+        &state.pool,
+        phase_filter,
+        theme_filter.as_deref(),
+        min_rating,
+        max_rating,
+        start_id,
+        true,
+        limit,
+    )
+    .await?;
+
+    if (rows.len() as i64) < limit && start_id > min_id.unwrap_or(0) {
+        let remaining = limit - rows.len() as i64;
+        let mut wrap = fetch_puzzles_from_id(
+            &state.pool,
+            phase_filter,
+            theme_filter.as_deref(),
+            min_rating,
+            max_rating,
+            start_id,
+            false,
+            remaining,
+        )
+        .await?;
+        rows.append(&mut wrap);
+    }
 
     let puzzles = rows
         .into_iter()
@@ -373,4 +365,43 @@ pub async fn list_community_puzzles(
         total_count,
         puzzles,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_puzzles_from_id(
+    pool: &sqlx::SqlitePool,
+    phase_filter: Option<&str>,
+    theme_filter: Option<&str>,
+    min_rating: i64,
+    max_rating: i64,
+    pivot_id: i64,
+    gte: bool,
+    limit: i64,
+) -> Result<Vec<sqlx::sqlite::SqliteRow>, AppError> {
+    let op = if gte { ">=" } else { "<" };
+    let mut sql = format!(
+        "SELECT id, fen_before, color, phase, move_number, played_san, played_uci, best_san, best_uci, classification, refutation_line, opp_last_from, opp_last_to, rating, themes
+         FROM community_puzzles
+         WHERE id {op} ? AND rating >= ? AND rating <= ?"
+    );
+    if phase_filter.is_some() {
+        sql.push_str(" AND phase = ?");
+    }
+    if theme_filter.is_some() {
+        sql.push_str(" AND themes LIKE ?");
+    }
+    sql.push_str(" ORDER BY id ASC LIMIT ?");
+
+    let mut q = sqlx::query(&sql)
+        .bind(pivot_id)
+        .bind(min_rating)
+        .bind(max_rating);
+    if let Some(ph) = phase_filter {
+        q = q.bind(ph);
+    }
+    if let Some(th) = theme_filter {
+        q = q.bind(th);
+    }
+    let rows = q.bind(limit).fetch_all(pool).await?;
+    Ok(rows)
 }

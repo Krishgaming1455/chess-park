@@ -143,7 +143,7 @@ where
 
 #[tokio::test]
 async fn test_friends_api_lifecycle() {
-    let (_addr, app, _state) = spawn_server().await;
+    let (_addr, app, state) = spawn_server().await;
     let (cookie_a, user_a) = create_guest(&app).await;
     let (cookie_b, user_b) = create_guest(&app).await;
     let name_a = user_a["username"].as_str().unwrap();
@@ -227,7 +227,26 @@ async fn test_friends_api_lifecycle() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 8. A sends a new request and B accepts it
+    // 8. Immediate re-request after decline hits 24-hour cooldown (429)
+    let (st, _) = request_json(
+        &app,
+        "POST",
+        "/api/v1/friends/request",
+        &cookie_a,
+        Some(json!({ "username": name_b })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // After cooldown expires, A can send a new request and B accepts it
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+    sqlx::query("UPDATE friendships SET updated_at = ? WHERE id = ?")
+        .bind(&old_ts)
+        .bind(&req_id_1)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
     let (st, req_ab2) = request_json(
         &app,
         "POST",

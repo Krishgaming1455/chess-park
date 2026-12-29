@@ -23,7 +23,7 @@ use axum::{
 };
 use std::path::PathBuf;
 use tower::ServiceExt;
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
 
 pub fn build_router(state: AppState) -> Router {
     let api_routes = Router::new()
@@ -108,6 +108,7 @@ pub fn build_router(state: AppState) -> Router {
         .fallback(static_or_spa_fallback)
         .layer(middleware::from_fn_with_state(state.clone(), origin_check))
         .layer(middleware::from_fn(security_headers))
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -186,14 +187,31 @@ async fn static_or_spa_fallback(State(state): State<AppState>, req: Request) -> 
     let serve_dir = ServeDir::new(&static_dir);
 
     match serve_dir.oneshot(req).await {
-        Ok(res) if res.status() != StatusCode::NOT_FOUND => res.into_response(),
+        Ok(res) if res.status() != StatusCode::NOT_FOUND => {
+            let mut resp = res.into_response();
+            let cache_val = if path.starts_with("/assets/") {
+                // Vite content-hashed assets are safe to cache permanently
+                "public, max-age=31536000, immutable"
+            } else if path == "/" || path == "/index.html" || path == "/version.json" {
+                "no-cache"
+            } else {
+                "public, max-age=86400"
+            };
+            resp.headers_mut()
+                .entry(header::CACHE_CONTROL)
+                .or_insert(HeaderValue::from_static(cache_val));
+            resp
+        }
         Ok(_) | Err(_) => {
             if (method == Method::GET || method == Method::HEAD) && !path.starts_with("/assets/") {
                 let index_path = static_dir.join("index.html");
                 if let Ok(bytes) = tokio::fs::read(&index_path).await {
                     return (
                         StatusCode::OK,
-                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        [
+                            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (header::CACHE_CONTROL, "no-cache"),
+                        ],
                         bytes,
                     )
                         .into_response();
