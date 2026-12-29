@@ -10,6 +10,9 @@ import { PreferencesProvider } from './store/preferences';
 const AboutPage = lazy(() =>
   import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })),
 );
+const BoardEditorPage = lazy(() =>
+  import('./pages/BoardEditorPage').then((m) => ({ default: m.BoardEditorPage })),
+);
 const BotPage = lazy(() =>
   import('./pages/BotPage').then((m) => ({ default: m.BotPage })),
 );
@@ -21,6 +24,9 @@ const FeedbackPage = lazy(() =>
 );
 const FriendsPage = lazy(() =>
   import('./pages/FriendsPage').then((m) => ({ default: m.FriendsPage })),
+);
+const HandoffPage = lazy(() =>
+  import('./pages/HandoffPage').then((m) => ({ default: m.HandoffPage })),
 );
 const OpeningsPage = lazy(() =>
   import('./pages/OpeningsPage').then((m) => ({ default: m.OpeningsPage })),
@@ -113,9 +119,11 @@ export function App() {
                   <Route path="/openings" element={<OpeningsPage />} />
                   <Route path="/trainer" element={<TrainerPage />} />
                   <Route path="/review" element={<ReviewPage />} />
+                  <Route path="/editor" element={<BoardEditorPage />} />
                   <Route path="/tournaments" element={<TournamentsPage />} />
                   <Route path="/tournaments/:id" element={<TournamentsPage />} />
                   <Route path="/friends" element={<FriendsPage />} />
+                  <Route path="/handoff" element={<HandoffPage />} />
                   <Route path="/feedback" element={<FeedbackPage />} />
                   <Route path="/profile/:username" element={<ProfilePage />} />
                   <Route path="/settings" element={<SettingsPage />} />

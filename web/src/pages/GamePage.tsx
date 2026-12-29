@@ -14,6 +14,7 @@ import {
   Loader2,
   MessageSquare,
   Microscope,
+  MonitorSmartphone,
   Radio,
   RotateCcw,
   RotateCw,
@@ -33,6 +34,7 @@ import {
 import { CapturedMaterial } from '../components/CapturedMaterial';
 import { ChessBoard } from '../components/ChessBoard';
 import { PgnExportMenu } from '../components/PgnExportMenu';
+import { PostGameSummaryCard } from '../components/PostGameSummaryCard';
 import { buildPgn } from '../services/pgnExport';
 import { notificationService } from '../services/notifications';
 import { soundService } from '../services/sound';
@@ -85,7 +87,7 @@ function formatResultTitle(
 export function GamePage() {
   const { id: gameId } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, openSwitchDevice } = useAuth();
 
   const [game, setGame] = useState<LiveGameState | null>(null);
   const [flipped, setFlipped] = useState(false);
@@ -108,6 +110,7 @@ export function GamePage() {
   const gameStartPlayedRef = useRef(false);
   const lowTimePlayedRef = useRef(false);
   const yourColorRef = useRef<LiveGameState['yourColor']>('spectator');
+  const lastLocalMoveSeqRef = useRef<number | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   const lastSyncRef = useRef<{
@@ -136,6 +139,7 @@ export function GamePage() {
     setInspectEval(null);
     setBoardSyncKey(0);
     yourColorRef.current = 'spectator';
+    lastLocalMoveSeqRef.current = null;
     gameStartPlayedRef.current = false;
     lowTimePlayedRef.current = false;
 
@@ -178,6 +182,7 @@ export function GamePage() {
           blackMs: st.blackMs,
           syncedAt: Date.now(),
         };
+        setBoardSyncKey((k) => k + 1);
         setWsError(null);
         if (st.status !== 'active') {
           setShowResultModal(true);
@@ -210,6 +215,16 @@ export function GamePage() {
             tabAlert: `♟ Your turn (${msg.move.san})`,
             tag: `game-turn-${gameId}`,
           });
+        }
+        // If our own move was played from another synced device (PC <-> Phone),
+        // cancel any stale queued premove/drag state on this device.
+        if (myTurnCode && msg.turn !== myTurnCode) {
+          const playedSeq = msg.seq - 1;
+          if (lastLocalMoveSeqRef.current !== playedSeq) {
+            setBoardSyncKey((k) => k + 1);
+          } else {
+            lastLocalMoveSeqRef.current = null;
+          }
         }
         setGame((prev) => {
           if (!prev) return prev;
@@ -381,6 +396,7 @@ export function GamePage() {
 
       if (msg.type === 'error' && (!msg.gameId || msg.gameId === gameId)) {
         setWsError(msg.message);
+        setBoardSyncKey((k) => k + 1);
       }
     });
 
@@ -466,7 +482,7 @@ export function GamePage() {
     return viewingLive
       ? game.fen
       : ply === 0
-        ? 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+        ? (game.initialFen || 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1')
         : game.moves[ply - 1]?.fen ?? game.fen;
   }, [game, inspectPly]);
 
@@ -542,6 +558,17 @@ export function GamePage() {
     ];
   }, [canEngineInspect, inspectEngineOn, inspectEval]);
 
+  const postGamePgn = useMemo(() => {
+    if (!game || game.status === 'active' || game.moves.length < 4) return '';
+    return buildPgn({
+      white: game.white.username,
+      black: game.black.username,
+      result: game.result ?? '*',
+      initialFen: game.initialFen ?? undefined,
+      movesSan: game.moves.map((m) => m.san),
+    });
+  }, [game]);
+
   if (!game) {
     return (
       <div className="mx-auto max-w-lg rounded-xl border border-border-subtle bg-surface-panel p-8 text-center">
@@ -609,11 +636,12 @@ export function GamePage() {
   const boardFen = isViewingLive
     ? game.fen
     : activePly === 0
-      ? INITIAL_FEN
+      ? (game.initialFen ?? INITIAL_FEN)
       : game.moves[activePly - 1]?.fen ?? game.fen;
+  const startsBlack = (game.initialFen?.split(' ')[1] ?? 'w') === 'b';
   const boardTurnColor: 'white' | 'black' = isViewingLive
     ? turnColor
-    : activePly % 2 === 0
+    : (activePly % 2 === 0) !== startsBlack
       ? 'white'
       : 'black';
   const boardLastMoveUci =
@@ -634,6 +662,7 @@ export function GamePage() {
 
   const handleMove = (uci: string) => {
     if (!gameId || game.status !== 'active') return;
+    lastLocalMoveSeqRef.current = game.seq;
     setWsError(null);
     wsClient.send({
       type: 'game:move',
@@ -801,15 +830,34 @@ export function GamePage() {
                   : formatResultTitle(game.result, game.yourColor)}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setFlipped((f) => !f)}
-              title="Flip board"
-              aria-label="Flip board"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-secondary hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
-            >
-              <RotateCw className="h-4 w-4" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isPlayer && gameId && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openSwitchDevice({
+                      redirectPath: `/game/${gameId}`,
+                      tab: 'send',
+                    })
+                  }
+                  title="Switch to Phone or PC"
+                  aria-label="Switch Device"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-2.5 text-xs font-medium text-ink-secondary hover:border-accent/50 hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
+                >
+                  <MonitorSmartphone className="h-4 w-4 text-accent" />
+                  <span className="hidden sm:inline">Switch Device</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setFlipped((f) => !f)}
+                title="Flip board"
+                aria-label="Flip board"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-secondary hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
+              >
+                <RotateCw className="h-4 w-4" />
+              </button>
+            </div>
           </div>
 
           {/* Takeback request prompt */}
@@ -1044,9 +1092,10 @@ export function GamePage() {
               <button
                 type="button"
                 disabled={
-                  (game.yourColor === 'white'
-                    ? game.moves.length < 1
-                    : game.moves.length < 2) ||
+                  game.moves.length <
+                    (game.turn === (game.yourColor === 'white' ? 'w' : 'b')
+                      ? 2
+                      : 1) ||
                   game.takebackOfferBy === opponentColor
                 }
                 onClick={() => {
@@ -1280,7 +1329,15 @@ export function GamePage() {
               </p>
             </div>
 
-            <div className="flex flex-col gap-2 pt-2">
+            {postGamePgn && (
+              <PostGameSummaryCard
+                pgnOrMoves={postGamePgn}
+                focusColor={game.yourColor === 'black' ? 'b' : 'w'}
+                reviewTo={`/review?gameId=${encodeURIComponent(game.gameId)}`}
+              />
+            )}
+
+            <div className="flex flex-col gap-2 pt-1">
               {isPlayer && gameId && (
                 <button
                   type="button"
@@ -1303,12 +1360,14 @@ export function GamePage() {
                       : 'Rematch'}
                 </button>
               )}
-              <Link
-                to={`/review?gameId=${encodeURIComponent(game.gameId)}`}
-                className="w-full rounded-lg border border-border-subtle bg-surface-elevated px-4 py-2.5 text-sm font-medium text-ink-primary hover:bg-surface-hover"
-              >
-                Review Game
-              </Link>
+              {!postGamePgn && (
+                <Link
+                  to={`/review?gameId=${encodeURIComponent(game.gameId)}`}
+                  className="w-full rounded-lg border border-border-subtle bg-surface-elevated px-4 py-2.5 text-sm font-medium text-ink-primary hover:bg-surface-hover"
+                >
+                  Review Game
+                </Link>
+              )}
               <div className="flex gap-2">
                 <button
                   type="button"

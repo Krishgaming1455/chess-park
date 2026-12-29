@@ -182,9 +182,26 @@ async fn test_bot_game_persistence_and_validation() {
     assert_eq!(status, StatusCode::CREATED);
     let game_id = created["gameId"].as_str().unwrap().to_string();
 
-    // 2. Private by default: hidden from others (404), visible to owner (200)
-    let (anon_status, _) = get_json(&app, &format!("/api/v1/games/{game_id}")).await;
-    assert_eq!(anon_status, StatusCode::NOT_FOUND);
+    // 2. Bot games are visible/reviewable by default, with player identity anonymized until shared
+    let (anon_status, anon_detail) = get_json(&app, &format!("/api/v1/games/{game_id}")).await;
+    assert_eq!(anon_status, StatusCode::OK);
+    assert_eq!(anon_detail["white"]["username"], "Anonymous");
+    assert!(anon_detail["white"]["id"].is_null());
+    assert!(anon_detail["white"]["rating"].is_null());
+    assert_eq!(anon_detail["black"]["isBot"], true);
+    assert!(anon_detail["pgn"].as_str().unwrap().contains("[White \"Anonymous\"]"));
+    assert!(!anon_detail["pgn"].as_str().unwrap().contains(username));
+
+    let (lobby_status, lobby) = get_json(&app, "/api/v1/lobby").await;
+    assert_eq!(lobby_status, StatusCode::OK);
+    let lobby_game = lobby["recentGames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["gameId"] == game_id)
+        .expect("unshared bot game should appear in lobby recent games");
+    assert_eq!(lobby_game["white"]["username"], "Anonymous");
+    assert!(lobby_game["white"]["id"].is_null());
 
     let (status, detail) =
         get_json_with_cookie(&app, &format!("/api/v1/games/{game_id}"), &cookie).await;
@@ -208,7 +225,7 @@ async fn test_bot_game_persistence_and_validation() {
     let recent = profile["recentGames"].as_array().unwrap();
     assert!(recent.iter().any(|g| g["gameId"] == game_id && g["opponentType"] == "bot" && g["rated"] == false));
 
-    // 3b. Sharing makes it visible publicly
+    // 3b. Sharing reveals player identity on game detail, lobby, and public profile
     let (share_status, share_body) = post_json(
         &app,
         &format!("/api/v1/games/{game_id}/share"),
@@ -218,8 +235,16 @@ async fn test_bot_game_persistence_and_validation() {
     .await;
     assert_eq!(share_status, StatusCode::OK);
     assert_eq!(share_body["isShared"], true);
-    let (shared_anon_status, _) = get_json(&app, &format!("/api/v1/games/{game_id}")).await;
+    let (shared_anon_status, shared_detail) =
+        get_json(&app, &format!("/api/v1/games/{game_id}")).await;
     assert_eq!(shared_anon_status, StatusCode::OK);
+    assert_eq!(shared_detail["white"]["username"], username);
+    let (_, shared_profile) = get_json(&app, &format!("/api/v1/users/{username}")).await;
+    assert!(shared_profile["recentGames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["gameId"] == game_id && g["white"]["username"] == username));
 
     // 4. Rejects illegal move with Shakmaty
     let (status, err) = post_json(

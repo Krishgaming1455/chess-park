@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Bot,
   Clock,
@@ -87,7 +87,20 @@ export function HomePage() {
     }, 200);
     return () => window.clearTimeout(timer);
   }, [showOnlinePanel, playerQuery, loadPlayers]);
+  const [searchParams, setSearchParams] = useSearchParams();
   const [createOpen, setCreateOpen] = useState(false);
+  const [initialCustomFen, setInitialCustomFen] = useState<string | null>(null);
+
+  useEffect(() => {
+    const fenParam = searchParams.get('customFen');
+    if (fenParam && fenParam.trim()) {
+      setInitialCustomFen(fenParam.trim());
+      setCreateOpen(true);
+      const next = new URLSearchParams(searchParams);
+      next.delete('customFen');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   const loadLobby = useCallback(async () => {
     try {
@@ -470,10 +483,18 @@ export function HomePage() {
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2 text-[11px] text-ink-muted">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-muted">
                           <span>{c.rated ? 'Rated' : 'Casual'}</span>
                           <span>•</span>
                           <span className="capitalize">{c.colorPref}</span>
+                          {c.oddsLabel && (
+                            <>
+                              <span>•</span>
+                              <span className="font-medium text-amber-400">
+                                {c.oddsLabel}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -656,9 +677,11 @@ export function HomePage() {
       <CreateChallengeModal
         open={createOpen}
         initialTargetUsername={challengeTarget}
+        initialCustomFen={initialCustomFen}
         onClose={() => {
           setCreateOpen(false);
           setChallengeTarget(null);
+          setInitialCustomFen(null);
         }}
         onCreated={(ch) => {
           myCreatedChallengeIdsRef.current.add(ch.id);

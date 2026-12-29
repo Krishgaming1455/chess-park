@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import type { Key } from 'chessground/types';
 import {
   Bot,
+  Check,
   Clock,
   Eye,
   Loader2,
@@ -10,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Share2,
   SkipForward,
   Swords,
   Trash2,
@@ -95,7 +97,35 @@ export function TournamentsPage() {
   const [watchingBotMatch, setWatchingBotMatch] = useState<TournamentMatch | null>(null);
   const [liveBotState, setLiveBotState] = useState<BotMatchLiveState | null>(null);
   const [watchFlip, setWatchFlip] = useState(false);
+  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmSkipId, setConfirmSkipId] = useState<string | null>(null);
+  const [inviteNotice, setInviteNotice] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
   const detailReqRef = useRef(0);
+  const autoJoinedInviteRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const copyInviteLink = useCallback((tid: string) => {
+    const url = `${window.location.origin}/tournaments/${encodeURIComponent(tid)}?join=1`;
+    void navigator.clipboard?.writeText(url).catch(() => {});
+    setCopiedInviteId(tid);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedInviteId((cur) => (cur === tid ? null : cur));
+    }, 2200);
+  }, []);
 
   const loadList = useCallback(async () => {
     try {
@@ -131,7 +161,12 @@ export function TournamentsPage() {
   useEffect(() => {
     setLoading(true);
     setDetail(null);
+    setError(null);
+    setInviteNotice(null);
+    setConfirmDelete(false);
+    setConfirmSkipId(null);
     setWatchingBotMatch(null);
+    autoJoinedInviteRef.current = null;
     if (id) {
       void loadDetail(id);
     } else {
@@ -210,28 +245,41 @@ export function TournamentsPage() {
       return;
     }
     let cancelled = false;
-    apiFetch<BotMatchLiveState>(
-      `/tournaments/${encodeURIComponent(id)}/matches/${encodeURIComponent(watchingBotMatch.id)}/bot-state`
-    )
-      .then((s) => {
-        if (!cancelled) setLiveBotState(s);
-      })
-      .catch(() => {
-        if (!cancelled) setLiveBotState(null);
-      });
+    const matchId = watchingBotMatch.id;
+    const fetchBotState = () => {
+      apiFetch<BotMatchLiveState>(
+        `/tournaments/${encodeURIComponent(id)}/matches/${encodeURIComponent(matchId)}/bot-state`
+      )
+        .then((s) => {
+          if (!cancelled) setLiveBotState(s);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLiveBotState((prev) => (prev?.matchId === matchId ? prev : null));
+          }
+        });
+    };
 
+    fetchBotState();
     wsClient.connect();
     wsClient.send({ type: 'lobby:subscribe' });
+    const unsubStatus = wsClient.onStatusChange((status) => {
+      if (status === 'connected') {
+        wsClient.send({ type: 'lobby:subscribe' });
+        fetchBotState();
+      }
+    });
     const unsub = wsClient.subscribe((msg: ServerWsMessage) => {
       if (
         msg.type === 'tournament:bot_state' &&
-        msg.state.matchId === watchingBotMatch.id
+        msg.state.matchId === matchId
       ) {
         setLiveBotState(msg.state);
       }
     });
     return () => {
       cancelled = true;
+      unsubStatus();
       unsub();
     };
   }, [id, watchingBotMatch]);
@@ -274,6 +322,40 @@ export function TournamentsPage() {
       setBusy(false);
     }
   };
+
+  // Auto-join when opening a direct ?join=1 tournament invite link
+  useEffect(() => {
+    if (!id || !detail || detail.tournament.id !== id || !user) return;
+    if (searchParams.get('join') !== '1') return;
+    if (autoJoinedInviteRef.current === id) return;
+    autoJoinedInviteRef.current = id;
+    const next = new URLSearchParams(searchParams);
+    next.delete('join');
+    setSearchParams(next, { replace: true });
+    const alreadyJoined = detail.participants.some((p) => p.userId === user.id);
+    if (alreadyJoined) return;
+    if (detail.tournament.status !== 'open') {
+      setInviteNotice(
+        'This tournament has already started and is no longer accepting new players.'
+      );
+      return;
+    }
+    void (async () => {
+      setBusy(true);
+      setError(null);
+      try {
+        const updated = await apiFetch<TournamentDetail>(
+          `/tournaments/${encodeURIComponent(id)}/join`,
+          { method: 'POST' }
+        );
+        setDetail(updated);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not join tournament');
+      } finally {
+        setBusy(false);
+      }
+    })();
+  }, [id, detail, user, searchParams, setSearchParams]);
 
   if (loading && (id ? !detail : tournaments.length === 0)) {
     return (
@@ -345,6 +427,25 @@ export function TournamentsPage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => copyInviteLink(t.id)}
+              title="Copy direct invite link (auto-joins when opened)"
+              className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover cursor-pointer"
+            >
+              {copiedInviteId === t.id ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-accent" />
+                  Link Copied
+                </>
+              ) : (
+                <>
+                  <Share2 className="h-3.5 w-3.5 text-accent" />
+                  Copy Invite Link
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => void loadDetail(t.id)}
               className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover cursor-pointer"
             >
@@ -387,36 +488,87 @@ export function TournamentsPage() {
             )}
 
             {isCreator && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  setError(null);
-                  try {
-                    await apiFetch(`/tournaments/${t.id}`, {
-                      method: 'DELETE',
-                    });
-                    navigate('/tournaments');
-                  } catch (err) {
-                    setError(
-                      err instanceof Error
-                        ? err.message
-                        : 'Could not delete tournament'
-                    );
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-                title="Delete this tournament"
-                className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-medium text-red-400 hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Delete
-              </button>
+              confirmDelete ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setError(null);
+                      try {
+                        await apiFetch(`/tournaments/${t.id}`, {
+                          method: 'DELETE',
+                        });
+                        navigate('/tournaments');
+                      } catch (err) {
+                        setError(
+                          err instanceof Error
+                            ? err.message
+                            : 'Could not delete tournament'
+                        );
+                      } finally {
+                        setBusy(false);
+                        setConfirmDelete(false);
+                      }
+                    }}
+                    className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Confirm Delete
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmDelete(false)}
+                    className="inline-flex min-h-[40px] sm:min-h-[36px] items-center rounded-lg border border-border-subtle bg-surface-elevated px-2.5 py-2 text-xs font-medium text-ink-secondary hover:text-ink-primary cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmDelete(true)}
+                  title="Delete this tournament"
+                  className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-medium text-red-400 hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
+              )
             )}
           </div>
         </div>
+
+        {!user && searchParams.get('join') === '1' && t.status === 'open' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-soft px-4 py-2.5 text-xs text-ink-primary">
+            <span>
+              You opened a tournament invite link. Sign in to join{' '}
+              <strong>{t.name}</strong> automatically.
+            </span>
+            <Link
+              to="/login"
+              className="rounded-md bg-accent px-3 py-1 font-semibold text-white hover:bg-accent-hover"
+            >
+              Sign In
+            </Link>
+          </div>
+        )}
+
+        {inviteNotice && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-300">
+            <span>{inviteNotice}</span>
+            <button
+              type="button"
+              onClick={() => setInviteNotice(null)}
+              className="shrink-0 font-semibold hover:text-amber-200 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {error && (
           <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-400">
@@ -667,20 +819,43 @@ export function TournamentsPage() {
                                     )
                                   ) : null}
                                   {isCreator && (
-                                    <button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        void handleAction(
-                                          `/tournaments/${t.id}/matches/${m.id}/skip`
-                                        )
-                                      }
-                                      title="Host: Skip stuck match (mark aborted & advance round)"
-                                      className="inline-flex min-h-[38px] sm:min-h-[32px] items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-400 hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
-                                    >
-                                      <SkipForward className="h-3.5 w-3.5" />
-                                      Skip
-                                    </button>
+                                    confirmSkipId === m.id ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={async () => {
+                                            setConfirmSkipId(null);
+                                            await handleAction(
+                                              `/tournaments/${t.id}/matches/${m.id}/skip`
+                                            );
+                                          }}
+                                          className="inline-flex min-h-[38px] sm:min-h-[32px] items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-500 disabled:opacity-50 cursor-pointer"
+                                        >
+                                          <SkipForward className="h-3.5 w-3.5" />
+                                          Confirm Skip
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() => setConfirmSkipId(null)}
+                                          className="inline-flex min-h-[38px] sm:min-h-[32px] items-center rounded-md border border-border-subtle bg-surface-elevated px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink-primary cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => setConfirmSkipId(m.id)}
+                                        title="Host: Skip stuck match (mark aborted & advance round)"
+                                        className="inline-flex min-h-[38px] sm:min-h-[32px] items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-400 hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
+                                      >
+                                        <SkipForward className="h-3.5 w-3.5" />
+                                        Skip
+                                      </button>
+                                    )
                                   )}
                                 </>
                               ) : (
@@ -698,7 +873,14 @@ export function TournamentsPage() {
           </section>
         </div>
 
-        {watchingBotMatch && (
+        {watchingBotMatch && (() => {
+          const watchedMatch =
+            detail.matches.find((m) => m.id === watchingBotMatch.id) ??
+            watchingBotMatch;
+          const isMatchCompleted =
+            liveBotState?.status === 'completed' ||
+            watchedMatch.status === 'completed';
+          return (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
             role="dialog"
@@ -710,16 +892,22 @@ export function TournamentsPage() {
             <div className="w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-xl border border-border-subtle bg-surface-panel p-4 sm:p-5 shadow-2xl space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="inline-flex items-center gap-1 rounded bg-red-600/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-red-400">
-                    <span className="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse" />
-                    Live
-                  </span>
+                  {isMatchCompleted ? (
+                    <span className="inline-flex items-center rounded bg-surface-elevated px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-secondary">
+                      Final
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded bg-red-600/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-red-400">
+                      <span className="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse" />
+                      Live
+                    </span>
+                  )}
                   <h3 className="truncate text-sm font-semibold text-ink-primary">
-                    {watchingBotMatch.whiteUsername ??
-                      `Stockfish Lv.${watchingBotMatch.botLevel ?? t.botLevel}`}{' '}
+                    {watchedMatch.whiteUsername ??
+                      `Stockfish Lv.${watchedMatch.botLevel ?? t.botLevel}`}{' '}
                     vs{' '}
-                    {watchingBotMatch.blackUsername ??
-                      `Stockfish Lv.${watchingBotMatch.botLevel ?? t.botLevel}`}
+                    {watchedMatch.blackUsername ??
+                      `Stockfish Lv.${watchedMatch.botLevel ?? t.botLevel}`}
                   </h3>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -743,12 +931,32 @@ export function TournamentsPage() {
               </div>
 
               {!liveBotState ? (
+                watchedMatch.status === 'completed' ? (
+                  <div className="rounded-lg border border-border-subtle bg-surface-bg p-8 text-center text-xs text-ink-secondary space-y-3">
+                    <p>
+                      Match ended (
+                      <span className="font-semibold text-ink-primary">
+                        {watchedMatch.result ?? 'completed'}
+                      </span>
+                      ).
+                    </p>
+                    {watchedMatch.gameId && (
+                      <Link
+                        to={`/review?gameId=${encodeURIComponent(watchedMatch.gameId)}`}
+                        className="inline-flex items-center rounded-md bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
+                      >
+                        Review Game
+                      </Link>
+                    )}
+                  </div>
+                ) : (
                 <div className="rounded-lg border border-border-subtle bg-surface-bg p-8 text-center text-xs text-ink-muted">
                   <Loader2 className="mx-auto h-5 w-5 animate-spin text-accent" />
                   <p className="mt-2">
                     Waiting for player&apos;s bot match board to sync...
                   </p>
                 </div>
+                )
               ) : (
                 <div className="grid gap-4 sm:grid-cols-[minmax(0,380px)_1fr] items-start">
                   <div className="space-y-2">
@@ -854,7 +1062,8 @@ export function TournamentsPage() {
               )}
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
     );
   }
@@ -1021,6 +1230,28 @@ export function TournamentsPage() {
                     Round {t.currentRound}/{t.totalRounds}
                   </span>
                 )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    copyInviteLink(t.id);
+                  }}
+                  title="Copy direct invite link"
+                  className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated px-2 py-1 text-[11px] font-medium text-ink-primary hover:bg-surface-hover cursor-pointer"
+                >
+                  {copiedInviteId === t.id ? (
+                    <>
+                      <Check className="h-3 w-3 text-accent" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="h-3 w-3 text-accent" />
+                      Invite
+                    </>
+                  )}
+                </button>
               </div>
             </Link>
           ))

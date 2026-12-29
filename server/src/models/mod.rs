@@ -127,6 +127,12 @@ pub enum AppError {
     #[error("Not found: {0}")]
     NotFound(&'static str, String),
 
+    #[error("Too many requests: {0}")]
+    TooManyRequests(&'static str, String),
+
+    #[error("Service unavailable: {0}")]
+    ServiceUnavailable(&'static str, String),
+
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
 
@@ -154,6 +160,14 @@ impl AppError {
     pub fn not_found(code: &'static str, msg: impl Into<String>) -> Self {
         Self::NotFound(code, msg.into())
     }
+
+    pub fn too_many_requests(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::TooManyRequests(code, msg.into())
+    }
+
+    pub fn service_unavailable(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::ServiceUnavailable(code, msg.into())
+    }
 }
 
 impl IntoResponse for AppError {
@@ -164,6 +178,8 @@ impl IntoResponse for AppError {
             AppError::Forbidden(code, msg) => (StatusCode::FORBIDDEN, code, msg),
             AppError::Conflict(code, msg) => (StatusCode::CONFLICT, code, msg),
             AppError::NotFound(code, msg) => (StatusCode::NOT_FOUND, code, msg),
+            AppError::TooManyRequests(code, msg) => (StatusCode::TOO_MANY_REQUESTS, code, msg),
+            AppError::ServiceUnavailable(code, msg) => (StatusCode::SERVICE_UNAVAILABLE, code, msg),
             AppError::Database(err) => {
                 tracing::error!(error = %err, "database error");
                 (

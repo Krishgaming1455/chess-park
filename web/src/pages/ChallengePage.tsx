@@ -188,6 +188,15 @@ export function ChallengePage() {
         </div>
       </div>
 
+      {(challenge.oddsLabel ||
+        challenge.initialFen ||
+        challenge.whiteTimeMs ||
+        challenge.blackTimeMs) && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-center text-xs font-medium text-amber-300">
+          Custom Odds: {challenge.oddsLabel ?? 'Handicap Match'}
+        </div>
+      )}
+
       {!isOpen ? (
         <div className="space-y-4 text-center">
           <p className="text-sm text-ink-secondary">

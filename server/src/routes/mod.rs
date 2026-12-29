@@ -3,11 +3,13 @@ pub mod bots;
 pub mod friends;
 pub mod health;
 pub mod tournaments;
+pub mod trainer;
 pub mod tts;
 
 use crate::{middleware::origin::origin_check, models::AppError, AppState};
 use axum::{
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
+    handler::Handler,
     http::{header, Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -25,6 +27,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/claim", post(auth::claim))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
+        .route(
+            "/auth/handoff",
+            post(auth::create_handoff).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/auth/handoff/redeem",
+            post(auth::redeem_handoff).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/friends", get(friends::list_friends))
         .route("/friends/request", post(friends::send_friend_request))
         .route("/friends/:id/accept", post(friends::accept_friend_request))
@@ -51,12 +61,23 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/tournaments/:id/matches/:match_id/bot-state",
-            get(tournaments::get_bot_match_state).post(tournaments::update_bot_match_state),
+            get(tournaments::get_bot_match_state).post(
+                tournaments::update_bot_match_state.layer(DefaultBodyLimit::max(32 * 1024)),
+            ),
         )
         .route("/bots/engines", get(bots::get_bot_engines))
-        .route("/bots/patricia/move", post(bots::patricia_move))
+        .route(
+            "/bots/patricia/move",
+            post(bots::patricia_move).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/tts/voices", get(tts::get_voices))
         .route("/tts", get(tts::synthesize))
+        .route(
+            "/trainer/community-puzzles",
+            get(trainer::list_community_puzzles).post(
+                trainer::contribute_community_puzzles.layer(DefaultBodyLimit::max(64 * 1024)),
+            ),
+        )
         .merge(crate::game::router())
         .fallback(api_not_found);
 

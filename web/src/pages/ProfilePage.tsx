@@ -421,12 +421,12 @@ export function ProfilePage() {
                             {g.isShared ? (
                               <>
                                 <Share2 className="h-2.5 w-2.5" />
-                                Shared
+                                Public
                               </>
                             ) : (
                               <>
                                 <Lock className="h-2.5 w-2.5" />
-                                Private
+                                Name Hidden
                               </>
                             )}
                           </span>
@@ -448,8 +448,8 @@ export function ProfilePage() {
                           }
                           title={
                             g.isShared
-                              ? 'Make this bot game private again'
-                              : 'Share this bot game & copy link'
+                              ? 'Hide your username on this bot game again'
+                              : 'Show your username publicly on this game & copy link'
                           }
                           className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-surface-elevated px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink-primary cursor-pointer disabled:opacity-50"
                         >
@@ -461,12 +461,12 @@ export function ProfilePage() {
                           ) : g.isShared ? (
                             <>
                               <Lock className="h-3.5 w-3.5" />
-                              Make Private
+                              Hide Name
                             </>
                           ) : (
                             <>
                               <Share2 className="h-3.5 w-3.5" />
-                              Share
+                              Make Public
                             </>
                           )}
                         </button>

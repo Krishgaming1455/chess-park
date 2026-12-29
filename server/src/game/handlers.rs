@@ -2,12 +2,12 @@ use crate::{
     auth::session::require_session_user,
     clock::TimeControlSpec,
     game::{
-        chess_logic::{build_pgn, validate_bot_moves, INITIAL_FEN},
+        chess_logic::{build_pgn_with_fen, validate_bot_moves_with_fen},
         manager::{ChallengeRow, GameRow},
         types::{
-            AcceptChallengeResponse, CreateChallengeRequest, GameDetail, PublicProfile,
-            RatingHistoryPoint, SaveBotGameRequest, SaveBotGameResponse, ServerWsMessage,
-            ShareGameRequest, ShareGameResponse, TopOpponent,
+            AcceptChallengeResponse, CompletedGameSummary, CreateChallengeRequest, GameDetail,
+            PublicProfile, RatingHistoryPoint, SaveBotGameRequest, SaveBotGameResponse,
+            ServerWsMessage, ShareGameRequest, ShareGameResponse, TopOpponent,
         },
     },
     models::{AppError, RatingsSummary, UserRow, UserStats},
@@ -60,6 +60,8 @@ pub fn router() -> Router<AppState> {
         .route("/challenges/:id", get(get_challenge))
         .route("/challenges/:id", delete(delete_challenge))
         .route("/challenges/:id/accept", post(accept_challenge))
+        .route("/games/my-active", get(get_my_active_games))
+        .route("/games/search-fen", get(search_games_by_fen))
         .route("/games/:id", get(get_game))
         .route("/games/:id/pgn", get(get_game_pgn))
         .route("/games/:id/share", post(share_game))
@@ -73,6 +75,17 @@ pub fn router() -> Router<AppState> {
 async fn get_lobby(State(state): State<AppState>) -> Result<Response, AppError> {
     let snapshot = state.realtime.lobby_snapshot().await?;
     Ok((StatusCode::OK, Json(snapshot)).into_response())
+}
+
+async fn get_my_active_games(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Response, AppError> {
+    let Ok((_, user)) = require_session_user(&state, &jar).await else {
+        return Ok((StatusCode::OK, Json(Vec::<crate::game::types::ActiveGameSummary>::new())).into_response());
+    };
+    let active = state.realtime.my_active_games(&user.id).await;
+    Ok((StatusCode::OK, Json(active)).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,6 +188,64 @@ async fn delete_challenge(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct FenSearchQuery {
+    fen: String,
+}
+
+async fn search_games_by_fen(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<FenSearchQuery>,
+) -> Result<Json<Vec<CompletedGameSummary>>, AppError> {
+    let placement = q.fen.trim().split(' ').next().unwrap_or("");
+    if placement.is_empty()
+        || placement.len() > 90
+        || !placement.contains('/')
+        || placement.contains('%')
+        || placement.contains('_')
+        || shakmaty::Board::from_ascii_board_fen(placement.as_bytes()).is_err()
+    {
+        return Err(AppError::bad_request("INVALID_FEN", "Invalid FEN placement"));
+    }
+
+    let caller_id = require_session_user(&state, &jar)
+        .await
+        .ok()
+        .map(|(_, u)| u.id);
+
+    let initial_like = format!("{placement} %");
+    let moves_like = format!("%\"fen\":\"{placement} %");
+
+    let rows: Vec<GameRow> = sqlx::query_as(
+        "SELECT * FROM games
+         WHERE status IN ('completed', 'aborted')
+           AND (initial_fen LIKE ? OR moves_json LIKE ?)
+         ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 25",
+    )
+    .bind(&initial_like)
+    .bind(&moves_like)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut summaries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut summary = state.realtime.completed_summary_from_row(row).await?;
+        if summary.opponent_type == "bot" && !summary.is_shared {
+            let is_participant = caller_id.as_deref().is_some_and(|uid| {
+                summary.white.id.as_deref() == Some(uid)
+                    || summary.black.id.as_deref() == Some(uid)
+            });
+            if !is_participant {
+                summary.anonymize_bot_player();
+            }
+        }
+        summaries.push(summary);
+    }
+
+    Ok(Json(summaries))
+}
+
 async fn get_game(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -196,7 +267,7 @@ async fn get_game(
                 }
             }
         }
-        let detail = GameDetail {
+        let mut detail = GameDetail {
             game_id: g.game_id.clone(),
             time_control: g.time_control.clone(),
             category: g.category.clone(),
@@ -208,7 +279,7 @@ async fn get_game(
             termination: g.termination.clone(),
             white: g.white.clone(),
             black: g.black.clone(),
-            initial_fen: INITIAL_FEN.to_string(),
+            initial_fen: g.initial_fen.clone(),
             final_fen: g.position.fen(),
             pgn: g.pgn.clone(),
             moves: g.moves.clone(),
@@ -220,15 +291,23 @@ async fn get_game(
             black_rating_before: g.black_rating_before,
             white_rating_after: g.white_rating_after,
             black_rating_after: g.black_rating_after,
-            is_shared: false,
+            is_shared: g.is_shared,
             started_at: g.started_at.clone(),
             ended_at: g.ended_at.clone(),
         };
+        if detail.opponent_type == "bot" && !detail.is_shared {
+            let is_participant = caller_id.as_deref().is_some_and(|uid| {
+                g.white_id.as_deref() == Some(uid) || g.black_id.as_deref() == Some(uid)
+            });
+            if !is_participant {
+                anonymize_bot_detail(&mut detail);
+            }
+        }
         return Ok((StatusCode::OK, Json(detail)).into_response());
     }
 
     match state.realtime.get_game_detail_from_db(&id).await {
-        Ok(detail) => {
+        Ok(mut detail) => {
             if detail.opponent_type == "bot" && !detail.is_shared {
                 let caller_id = require_session_user(&state, &jar)
                     .await
@@ -239,7 +318,7 @@ async fn get_game(
                         || detail.black.id.as_deref() == Some(uid)
                 });
                 if !is_participant {
-                    return Ok(not_found("Game not found"));
+                    anonymize_bot_detail(&mut detail);
                 }
             }
             Ok((StatusCode::OK, Json(detail)).into_response())
@@ -247,6 +326,10 @@ async fn get_game(
         Err(AppError::Database(sqlx::Error::RowNotFound)) => Ok(not_found("Game not found")),
         Err(err) => Err(err),
     }
+}
+
+fn anonymize_bot_detail(detail: &mut GameDetail) {
+    detail.anonymize_bot_player();
 }
 
 async fn get_game_pgn(
@@ -270,10 +353,23 @@ async fn get_game_pgn(
                 }
             }
         }
-        g.pgn.clone()
+        if g.opponent_type == "bot" && !g.is_shared {
+            let is_participant = caller_id.as_deref().is_some_and(|uid| {
+                g.white_id.as_deref() == Some(uid) || g.black_id.as_deref() == Some(uid)
+            });
+            if !is_participant {
+                let anon_white = !g.white.is_bot.unwrap_or(false);
+                let anon_black = !g.black.is_bot.unwrap_or(false);
+                crate::game::chess_logic::anonymize_pgn_headers(&g.pgn, anon_white, anon_black)
+            } else {
+                g.pgn.clone()
+            }
+        } else {
+            g.pgn.clone()
+        }
     } else {
         match state.realtime.get_game_detail_from_db(&id).await {
-            Ok(detail) => {
+            Ok(mut detail) => {
                 if detail.opponent_type == "bot" && !detail.is_shared {
                     let caller_id = require_session_user(&state, &jar)
                         .await
@@ -284,7 +380,7 @@ async fn get_game_pgn(
                             || detail.black.id.as_deref() == Some(uid)
                     });
                     if !is_participant {
-                        return Ok(not_found("Game not found"));
+                        anonymize_bot_detail(&mut detail);
                     }
                 }
                 detail.pgn
@@ -296,7 +392,11 @@ async fn get_game_pgn(
         }
     };
 
-    let disposition = format!("attachment; filename=\"chess-park-{id}.pgn\"");
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let disposition = format!("attachment; filename=\"chess-park-{safe_id}.pgn\"");
     Ok((
         StatusCode::OK,
         [
@@ -358,8 +458,9 @@ async fn save_bot_game(
         ));
     }
 
-    let (records, final_fen) = validate_bot_moves(&req.moves, spec.base_ms)
-        .map_err(|reason| AppError::bad_request("ILLEGAL_MOVE", reason))?;
+    let (canonical_initial_fen, records, final_fen) =
+        validate_bot_moves_with_fen(req.initial_fen.as_deref(), &req.moves, spec.base_ms)
+            .map_err(|reason| AppError::bad_request("ILLEGAL_MOVE", reason))?;
 
     let bot_name = format!("Stockfish Lv.{}", req.bot_level);
     let (white_id, black_id, white_name, black_name) = if req.player_color == "white" {
@@ -369,12 +470,13 @@ async fn save_bot_game(
     };
 
     let now_str = Utc::now().to_rfc3339();
-    let pgn = build_pgn(
+    let pgn = build_pgn_with_fen(
         white_name,
         black_name,
         &now_str,
         spec.name,
         &req.result,
+        &canonical_initial_fen,
         &records,
     );
     let moves_json = serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_string());
@@ -414,7 +516,7 @@ async fn save_bot_game(
     .bind(status)
     .bind(&req.result)
     .bind(&req.termination)
-    .bind(INITIAL_FEN)
+    .bind(&canonical_initial_fen)
     .bind(&final_fen)
     .bind(&pgn)
     .bind(&moves_json)
@@ -464,6 +566,10 @@ async fn share_game(
         .execute(&state.pool)
         .await?;
 
+    if let Some(arc) = state.realtime.get_live_game(&id).await {
+        arc.lock().await.is_shared = shared;
+    }
+
     Ok((
         StatusCode::OK,
         Json(ShareGameResponse {
@@ -483,10 +589,16 @@ struct RatingHistoryRow {
     recorded_at: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ProfileQuery {
+    limit: Option<i64>,
+}
+
 async fn get_public_profile(
     State(state): State<AppState>,
     jar: CookieJar,
     Path(username): Path<String>,
+    Query(query): Query<ProfileQuery>,
 ) -> Result<Response, AppError> {
     let user: Option<UserRow> = sqlx::query_as("SELECT * FROM users WHERE username = ?")
         .bind(&username)
@@ -502,15 +614,17 @@ async fn get_public_profile(
         .ok()
         .map(|(_, u)| u.id);
     let is_owner = caller_id.as_deref() == Some(user.id.as_str());
+    let games_limit = query.limit.unwrap_or(25).clamp(1, 200);
 
     let game_rows: Vec<GameRow> = if is_owner {
         sqlx::query_as(
             "SELECT * FROM games
              WHERE status IN ('completed', 'aborted') AND (white_id = ? OR black_id = ?)
-             ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 25",
+             ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ?",
         )
         .bind(&user.id)
         .bind(&user.id)
+        .bind(games_limit)
         .fetch_all(&state.pool)
         .await?
     } else {
@@ -519,10 +633,11 @@ async fn get_public_profile(
              WHERE status IN ('completed', 'aborted')
                AND (white_id = ? OR black_id = ?)
                AND (opponent_type != 'bot' OR is_shared = 1)
-             ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 25",
+             ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ?",
         )
         .bind(&user.id)
         .bind(&user.id)
+        .bind(games_limit)
         .fetch_all(&state.pool)
         .await?
     };

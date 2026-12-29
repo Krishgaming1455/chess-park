@@ -2,6 +2,7 @@ import type {
   ApiErrorBody,
   ChallengeSummary,
   ClaimRequest,
+  CompletedGameSummary,
   CreateChallengeRequest,
   FeedbackCategory,
   FeedbackItem,
@@ -136,6 +137,32 @@ export const api = {
     });
   },
 
+  createHandoff(redirectPath?: string) {
+    return request<import('../types/contracts').CreatedHandoff>(
+      '/api/v1/auth/handoff',
+      {
+        method: 'POST',
+        body: JSON.stringify({ redirectPath }),
+      }
+    );
+  },
+
+  redeemHandoff(payload: { token?: string; code?: string }) {
+    return request<import('../types/contracts').RedeemHandoffResponse>(
+      '/api/v1/auth/handoff/redeem',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  getMyActiveGames() {
+    return request<import('../types/contracts').ActiveGameSummary[]>(
+      '/api/v1/games/my-active'
+    );
+  },
+
   getLobby(): Promise<LobbySnapshot> {
     return request<LobbySnapshot>('/api/v1/lobby');
   },
@@ -170,6 +197,12 @@ export const api = {
     return request<GameDetail>(`/api/v1/games/${encodeURIComponent(id)}`);
   },
 
+  searchGamesByFen(fen: string): Promise<CompletedGameSummary[]> {
+    return request<CompletedGameSummary[]>(
+      `/api/v1/games/search-fen?fen=${encodeURIComponent(fen)}`
+    );
+  },
+
   saveBotGame(payload: SaveBotGameRequest): Promise<{ gameId: string }> {
     return request<{ gameId: string }>('/api/v1/games/bot', {
       method: 'POST',
@@ -190,9 +223,11 @@ export const api = {
     );
   },
 
-  getUserProfile(username: string): Promise<PublicProfile> {
+  getUserProfile(username: string, limit?: number): Promise<PublicProfile> {
+    const qs =
+      limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : '';
     return request<PublicProfile>(
-      `/api/v1/users/${encodeURIComponent(username)}`
+      `/api/v1/users/${encodeURIComponent(username)}${qs}`
     );
   },
 
@@ -298,5 +333,49 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  contributeCommunityPuzzles(
+    puzzles: {
+      fenBefore: string;
+      playedUci: string;
+      bestUci: string;
+      phase: 'opening' | 'middlegame' | 'endgame';
+      moveNumber: number;
+      classification: string;
+      refutationLine?: string;
+      oppLastFrom?: string;
+      oppLastTo?: string;
+    }[],
+  ): Promise<{ accepted: number; totalCount: number }> {
+    return request('/api/v1/trainer/community-puzzles', {
+      method: 'POST',
+      body: JSON.stringify({ puzzles }),
+    });
+  },
+
+  listCommunityPuzzles(
+    phase: 'all' | 'opening' | 'middlegame' | 'endgame' = 'all',
+    limit = 60,
+  ): Promise<{
+    totalCount: number;
+    puzzles: {
+      id: string;
+      ply: number;
+      moveNumber: number;
+      color: 'w' | 'b';
+      phase: 'opening' | 'middlegame' | 'endgame';
+      fenBefore: string;
+      oppLastMove?: [string, string] | null;
+      playedSan: string;
+      playedUci: string;
+      bestSan: string;
+      bestUci: string;
+      classification: string;
+      refutationLine: string;
+    }[];
+  }> {
+    const params = new URLSearchParams({ phase, limit: String(limit) });
+    return request(`/api/v1/trainer/community-puzzles?${params.toString()}`);
   },
 };

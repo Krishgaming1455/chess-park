@@ -47,6 +47,20 @@ class WsClient {
     this.setStatus('disconnected');
   }
 
+  reconnect(): void {
+    this.clearTimers();
+    this.reconnectAttempts = 0;
+    this.pendingQueue = [];
+    if (this.socket) {
+      const old = this.socket;
+      this.socket = null;
+      old.close();
+    }
+    this.setStatus('disconnected');
+    this.shouldReconnect = true;
+    this.openSocket();
+  }
+
   send(msg: ClientWsMessage): void {
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(msg));

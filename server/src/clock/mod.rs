@@ -87,12 +87,21 @@ pub struct GameClock {
 
 impl GameClock {
     pub fn new(spec: TimeControlSpec) -> Self {
+        Self::new_with_times(spec, spec.base_ms, spec.base_ms, Color::White)
+    }
+
+    pub fn new_with_times(
+        spec: TimeControlSpec,
+        white_ms: i64,
+        black_ms: i64,
+        turn: Color,
+    ) -> Self {
         Self {
             spec,
-            white_ms: spec.base_ms,
-            black_ms: spec.base_ms,
+            white_ms,
+            black_ms,
             turn_started_at: None,
-            turn: Color::White,
+            turn,
             ply: 0,
         }
     }
@@ -279,5 +288,39 @@ mod tests {
             Some(Color::White)
         );
         assert_eq!(clock.white_ms, 0);
+    }
+
+    #[test]
+    fn black_to_move_custom_fen_deducts_black_clock_after_two_free_plies() {
+        let spec = TimeControlSpec::parse("5+0").unwrap();
+        let mut clock = GameClock::new_with_times(spec, 60_000, 120_000, Color::Black);
+        let t0 = Instant::now();
+
+        // Ply 0 (Black) & Ply 1 (White) are free
+        assert_eq!(
+            clock.on_move(t0 + Duration::from_secs(5)),
+            ClockMoveOutcome::Ok {
+                white_ms: 60_000,
+                black_ms: 120_000
+            }
+        );
+        assert_eq!(
+            clock.on_move(t0 + Duration::from_secs(10)),
+            ClockMoveOutcome::Ok {
+                white_ms: 60_000,
+                black_ms: 120_000
+            }
+        );
+        assert_eq!(clock.turn, Color::Black);
+
+        // Ply 2 (Black) spends 2150ms -> 2000ms deducted from Black's clock, not White's
+        let res2 = clock.on_move(t0 + Duration::from_millis(12_150));
+        assert_eq!(
+            res2,
+            ClockMoveOutcome::Ok {
+                white_ms: 60_000,
+                black_ms: 118_000
+            }
+        );
     }
 }

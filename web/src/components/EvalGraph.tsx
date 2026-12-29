@@ -9,6 +9,7 @@ interface EvalGraphProps {
 }
 
 const DOT_COLORS: Partial<Record<AnalyzedMove['classification'], string>> = {
+  tricky: '#a855f7',
   inaccuracy: '#eab308',
   mistake: '#f97316',
   miss: '#fb7185',

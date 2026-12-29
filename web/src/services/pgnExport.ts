@@ -5,8 +5,12 @@ export interface PgnBuildOptions {
   white?: string;
   black?: string;
   result?: string;
+  initialFen?: string;
   movesSan: string[];
 }
+
+const STANDARD_START_FEN =
+  'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 export function buildPgn(opts: PgnBuildOptions): string {
   const dateStr = opts.date ?? new Date().toISOString().slice(0, 10).replace(/-/g, '.');
@@ -18,6 +22,10 @@ export function buildPgn(opts: PgnBuildOptions): string {
     `[Black "${opts.black ?? 'Black'}"]`,
     `[Result "${opts.result ?? '*'}"]`,
   ];
+  if (opts.initialFen && opts.initialFen !== STANDARD_START_FEN) {
+    headers.push('[SetUp "1"]');
+    headers.push(`[FEN "${opts.initialFen}"]`);
+  }
 
   const bodyTokens: string[] = [];
   for (let i = 0; i < opts.movesSan.length; i += 2) {

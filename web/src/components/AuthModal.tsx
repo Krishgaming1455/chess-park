@@ -1,5 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { CheckCircle2, LogOut, ShieldCheck, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  LogOut,
+  MonitorSmartphone,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import { ApiError } from '../services/api';
 import { useAuth, type AuthModalTab } from '../store/auth';
 
@@ -11,6 +17,7 @@ export function AuthModal() {
     authModalOpen,
     authModalTab,
     closeAuthModal,
+    openSwitchDevice,
     claimUsername,
     login,
     logout,
@@ -262,6 +269,20 @@ export function AuthModal() {
                   : 'Log In'}
             </button>
           </form>
+
+          <div className="mt-4 border-t border-border-subtle pt-3 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                closeAuthModal();
+                openSwitchDevice({ tab: 'receive' });
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:underline cursor-pointer"
+            >
+              <MonitorSmartphone className="h-3.5 w-3.5" />
+              <span>Playing on another device? Switch Device with a code</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

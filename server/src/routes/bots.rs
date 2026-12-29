@@ -1,19 +1,72 @@
-use crate::{models::AppError, AppState};
+use crate::{middleware::client_ip::ClientIp, models::AppError, AppState};
 use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use shakmaty::{fen::Fen, uci::UciMove, CastlingMode, Chess, EnPassantMode, Position};
-use std::{path::Path, process::Stdio, sync::OnceLock, time::Duration};
+use std::{
+    net::IpAddr,
+    path::Path,
+    process::Stdio,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::Semaphore,
 };
 
-// Cap concurrent native Patricia searches to protect 2-core / 1.5 GB budget
+const PATRICIA_RATE_WINDOW: Duration = Duration::from_secs(10);
+const PATRICIA_RATE_MAX_REQS: u32 = 30;
+const PATRICIA_QUEUE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+// Cap concurrent native Patricia searches and guard against host CPU overload
 static PATRICIA_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
 fn patricia_semaphore() -> &'static Semaphore {
     PATRICIA_SEMAPHORE.get_or_init(|| Semaphore::new(2))
+}
+
+/// Returns true when the host's 1-minute Linux load average indicates the CPU cores
+/// are already saturated (e.g. host user is playing games / watching video / heavy apps),
+/// letting bot requests fail fast to 503 so clients offload to local WASM Stockfish.
+fn is_host_cpu_busy() -> bool {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(2.0);
+    let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") else {
+        return false;
+    };
+    let Some(one_min) = loadavg
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+    else {
+        return false;
+    };
+    // Allow normal desktop usage; back off when 1m load approaches or exceeds core count
+    let threshold = (cores * 0.85).max(1.5);
+    one_min >= threshold
+}
+
+async fn check_patricia_rate_limit(state: &AppState, ip: IpAddr) -> Result<(), AppError> {
+    let now = Instant::now();
+    let mut map = state.patricia_rate_limits.lock().await;
+    if map.len() > 1024 {
+        map.retain(|_, (started, _)| now.duration_since(*started) < PATRICIA_RATE_WINDOW);
+    }
+    let entry = map.entry(ip).or_insert((now, 0));
+    if now.duration_since(entry.0) >= PATRICIA_RATE_WINDOW {
+        *entry = (now, 1);
+        return Ok(());
+    }
+    if entry.1 >= PATRICIA_RATE_MAX_REQS {
+        return Err(AppError::too_many_requests(
+            "RATE_LIMITED",
+            "Too many engine move requests; please wait a moment",
+        ));
+    }
+    entry.1 += 1;
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -70,8 +123,11 @@ pub async fn get_bot_engines(State(state): State<AppState>) -> Json<BotEnginesRe
 
 pub async fn patricia_move(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<PatriciaMoveRequest>,
 ) -> Result<Json<PatriciaMoveResponse>, AppError> {
+    check_patricia_rate_limit(&state, client_ip).await?;
+
     let bin_path = state
         .config
         .patricia_bin
@@ -91,6 +147,9 @@ pub async fn patricia_move(
 
     // Validate FEN and move list via Shakmaty before passing anything to UCI
     let mut pos: Chess = if let Some(ref fen_str) = req.fen {
+        if fen_str.len() > 160 {
+            return Err(AppError::bad_request("INVALID_FEN", "FEN string too long"));
+        }
         let parsed: Fen = fen_str
             .parse()
             .map_err(|_| AppError::bad_request("INVALID_FEN", "Invalid FEN string"))?;
@@ -102,6 +161,9 @@ pub async fn patricia_move(
     };
 
     for uci_str in &req.moves {
+        if uci_str.len() > 8 {
+            return Err(AppError::bad_request("INVALID_MOVE", "Invalid UCI move"));
+        }
         let parsed_uci: UciMove = uci_str
             .parse()
             .map_err(|_| AppError::bad_request("INVALID_MOVE", "Invalid UCI move"))?;
@@ -122,9 +184,22 @@ pub async fn patricia_move(
     let (skill_level, default_ms) = level_to_skill_and_ms(req.level);
     let movetime_ms = req.movetime_ms.unwrap_or(default_ms).clamp(60, 700);
 
-    let _permit = patricia_semaphore().acquire().await.map_err(|_| {
-        AppError::Internal("Engine semaphore closed".to_string())
-    })?;
+    if is_host_cpu_busy() {
+        return Err(AppError::service_unavailable(
+            "ENGINE_BUSY",
+            "Host CPU is busy; falling back to client engine",
+        ));
+    }
+
+    let _permit = tokio::time::timeout(PATRICIA_QUEUE_TIMEOUT, patricia_semaphore().acquire())
+        .await
+        .map_err(|_| {
+            AppError::service_unavailable(
+                "ENGINE_BUSY",
+                "Engine is busy; please try again shortly",
+            )
+        })?
+        .map_err(|_| AppError::Internal("Engine semaphore closed".to_string()))?;
 
     let (bestmove, eval_cp, eval_mate) =
         run_patricia_uci(&bin_path, &validated_fen, skill_level, movetime_ms).await?;
@@ -202,7 +277,12 @@ async fn run_patricia_uci(
 
     let _ = stdin.write_all(b"quit\n").await;
     drop(stdin);
-    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+    if tokio::time::timeout(Duration::from_millis(300), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
 
     let bestmove = best.ok_or_else(|| {
         AppError::Internal("Patricia did not return a bestmove".to_string())

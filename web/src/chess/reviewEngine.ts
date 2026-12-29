@@ -12,6 +12,7 @@ export type MoveClassification =
   | 'best'
   | 'excellent'
   | 'good'
+  | 'tricky'
   | 'inaccuracy'
   | 'mistake'
   | 'miss'
@@ -108,6 +109,10 @@ export interface AnalyzedMove {
   moveAccuracy: number;
   /** Top MultiPV engine lines from the post-move position (up to 3). */
   topLines?: TopEngineLine[];
+  /** Best engine continuation from before this move was played (SAN). */
+  bestLineSan?: string[];
+  /** Best engine continuation from before this move was played (UCI). */
+  bestLineUci?: string[];
   /** Opponent's refutation PV in SAN (for inaccuracies/mistakes/blunders). */
   refutationSan?: string[];
   /** Opponent's refutation PV in UCI (for inaccuracies/mistakes/blunders). */
@@ -122,6 +127,7 @@ export interface ClassificationCounts {
   best: number;
   excellent: number;
   good: number;
+  tricky: number;
   inaccuracy: number;
   mistake: number;
   miss: number;
@@ -137,6 +143,8 @@ export interface ReviewAnalysisResult {
   moves: AnalyzedMove[];
   whiteAccuracy: number;
   blackAccuracy: number;
+  whiteAcpl: number;
+  blackAcpl: number;
   estimatedWhiteElo: number;
   estimatedBlackElo: number;
   phaseAccuracy: {
@@ -170,6 +178,10 @@ export interface AnalysisOptions {
   onProgress?: (progress: AnalysisProgress) => void;
   /** Optional AbortSignal to cancel analysis. */
   signal?: AbortSignal;
+  /** Optional pause (ms) between plies to yield CPU in Eco mode. */
+  yieldMs?: number;
+  /** Skip persisting the result to the local review cache (used by quick post-game previews). */
+  skipCacheWrite?: boolean;
 }
 
 export interface ParsedGameMove {
@@ -186,7 +198,7 @@ export interface ParsedGameInput {
   headers: Record<string, string>;
 }
 
-const CACHE_STORAGE_KEY = 'chesspark_review_cache_v2';
+const CACHE_STORAGE_KEY = 'chesspark_review_cache_v5';
 const MAX_CACHED_REVIEWS = 25;
 
 function clamp(val: number, min: number, max: number): number {
@@ -356,10 +368,15 @@ export function uciPvToSan(
 /**
  * Compute per-move accuracy [0..100] from expected-points loss [0..1].
  */
-export function lossToMoveAccuracy(loss: number): number {
+export function lossToMoveAccuracy(loss: number, cpLoss?: number): number {
   const safeLoss = Math.max(0, loss);
-  const score = 103.1668 * Math.exp(-4.354 * safeLoss) - 3.1669;
-  return clamp(Math.round(score * 10) / 10, 0, 100);
+  const winAcc = clamp(103.1668 * Math.exp(-5.2 * safeLoss) - 3.1669, 0, 100);
+  if (cpLoss === undefined) {
+    return Math.round(winAcc * 10) / 10;
+  }
+  const safeCp = Math.max(0, cpLoss);
+  const cpAcc = clamp(100 * Math.exp(-0.0045 * safeCp), 0, 100);
+  return clamp(Math.round((0.55 * winAcc + 0.45 * cpAcc) * 10) / 10, 0, 100);
 }
 
 function classifyMove(
@@ -385,6 +402,7 @@ function emptyCounts(): ClassificationCounts {
     best: 0,
     excellent: 0,
     good: 0,
+    tricky: 0,
     inaccuracy: 0,
     mistake: 0,
     miss: 0,
@@ -432,18 +450,10 @@ function isSacrificeCandidate(
     // Check ACTUAL legal opponent captures in the resulting position AND verify legal recapture availability
     const legalMoves = chAfter.moves({ verbose: true });
     for (const m of legalMoves) {
-      if (!m.captured) continue;
-      const targetVal = PIECE_VALUES[m.captured] ?? 0;
-      if (targetVal < 3) continue;
+      if (!m.captured || m.to !== dest) continue;
+      if (!movedPiece || movedVal < 3) continue;
       const capturerVal = PIECE_VALUES[m.piece] ?? 99;
-      if (m.to === dest && movedPiece && movedVal >= 3) {
-        if (capturerVal < movedVal || !hasLegalRecaptureOnSquare(fenAfter, m)) {
-          return true;
-        }
-      } else if (
-        capturerVal < targetVal ||
-        !hasLegalRecaptureOnSquare(fenAfter, m)
-      ) {
+      if (capturerVal < movedVal || !hasLegalRecaptureOnSquare(fenAfter, m)) {
         return true;
       }
     }
@@ -451,6 +461,79 @@ function isSacrificeCandidate(
     return false;
   } catch {
     return false;
+  }
+}
+
+function isTrickyMove(
+  fenBefore: string,
+  fenAfter: string,
+  playedUci: string,
+  playedSan: string,
+  moverColor: 'w' | 'b',
+  baseClassification: MoveClassification,
+  loss: number,
+  moverWinAfter: number,
+  nextEval: PositionEval,
+): boolean {
+  // Tricky (!?) is a playable suboptimal move (good or inaccuracy) that creates
+  // a practical tactical trap where the opponent has a narrow path to defend.
+  if (baseClassification !== 'good' && baseClassification !== 'inaccuracy') {
+    return false;
+  }
+  if (loss > 0.1 || moverWinAfter < 0.25 || nextEval.topLines.length < 2) {
+    return false;
+  }
+
+  const oppW0 = cpToWinProbWhite(
+    nextEval.topLines[0].evalCp,
+    nextEval.topLines[0].evalMate,
+  );
+  const oppW1 = cpToWinProbWhite(
+    nextEval.topLines[1].evalCp,
+    nextEval.topLines[1].evalMate,
+  );
+  const oppM0 = moverColor === 'w' ? 1 - oppW0 : oppW0;
+  const oppM1 = moverColor === 'w' ? 1 - oppW1 : oppW1;
+  const oppTrapGap = oppM0 - oppM1;
+  if (oppTrapGap < 0.14) {
+    return false;
+  }
+
+  if (playedSan.includes('+')) {
+    return true;
+  }
+
+  try {
+    const chBefore = new Chess(fenBefore);
+    const chAfter = new Chess(fenAfter);
+    const dest = playedUci.slice(2, 4) as Parameters<Chess['get']>[0];
+    const orig = playedUci.slice(0, 2);
+    const movedPiece = chAfter.get(dest);
+    const capturedTarget = chBefore.get(dest);
+
+    // Exclude passive retreats (backward moves without capture)
+    const fromRank = Number(orig[1]);
+    const toRank = Number(dest[1]);
+    const movedBackward =
+      moverColor === 'w' ? toRank < fromRank : toRank > fromRank;
+    if (movedBackward && !capturedTarget && oppTrapGap < 0.22) {
+      return false;
+    }
+
+    // Check if the moved piece or resulting position leaves an aggressive trap/sacrifice
+    if (isSacrificeCandidate(fenAfter, playedUci)) {
+      return true;
+    }
+
+    // Aggressive advance into opponent's side or non-trivial threat creating narrow defense
+    const enteredEnemyHalf = moverColor === 'w' ? toRank >= 5 : toRank <= 4;
+    if (movedPiece && movedPiece.type !== 'k' && enteredEnemyHalf) {
+      return true;
+    }
+
+    return oppTrapGap >= 0.2;
+  } catch {
+    return oppTrapGap >= 0.2;
   }
 }
 
@@ -539,7 +622,7 @@ export function parseGameInput(pgnOrMoves: string | string[]): ParsedGameInput {
 }
 
 function hashCacheKey(initialFen: string, moves: ParsedGameMove[], depth: number): string {
-  const payload = `${initialFen}|${moves.map((m) => m.uci).join(' ')}|d${depth}|v6`;
+  const payload = `${initialFen}|${moves.map((m) => m.uci).join(' ')}|d${depth}|v8`;
   let hash = 0x811c9dc5;
   for (let i = 0; i < payload.length; i++) {
     hash ^= payload.charCodeAt(i);
@@ -575,7 +658,12 @@ function readCachedReview(key: string): ReviewAnalysisResult | null {
     const map = JSON.parse(raw) as Record<string, ReviewAnalysisResult>;
     const hit = map[key];
     if (!hit) return null;
-    return { ...hit, fromCache: true };
+    return {
+      ...hit,
+      whiteAcpl: hit.whiteAcpl ?? 0,
+      blackAcpl: hit.blackAcpl ?? 0,
+      fromCache: true,
+    };
   } catch {
     return null;
   }
@@ -664,7 +752,7 @@ async function evaluateFenWithWorker(
   worker: StockfishWorker,
   fen: string,
   depth: number,
-  movetimeMs: number,
+  movetimeMs: number | undefined,
   multiPv: number,
   signal?: AbortSignal,
 ): Promise<PositionEval> {
@@ -730,7 +818,7 @@ export class ReviewEngine {
   public async evaluatePosition(
     fen: string,
     depth = 12,
-    movetimeMs = 450,
+    movetimeMs?: number,
     signal?: AbortSignal,
   ): Promise<PositionEval> {
     if (this.worker.isTerminated()) {
@@ -762,7 +850,9 @@ export class ReviewEngine {
     options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const depth = Math.max(4, Math.min(20, options.depth ?? 12));
-    const movetimeMs = Math.max(80, options.movetimeMs ?? 450);
+    // Omit movetime unless explicitly provided so fixed-depth reviews produce identical results across devices/accounts
+    const movetimeMs =
+      options.movetimeMs !== undefined ? Math.max(80, options.movetimeMs) : undefined;
     const thresholds: ClassificationThresholds = {
       ...DEFAULT_CLASSIFICATION_THRESHOLDS,
       ...options.thresholds,
@@ -807,6 +897,8 @@ export class ReviewEngine {
           moves: [],
           whiteAccuracy: 100,
           blackAccuracy: 100,
+          whiteAcpl: 0,
+          blackAcpl: 0,
           estimatedWhiteElo: 2600,
           estimatedBlackElo: 2600,
           phaseAccuracy: {
@@ -826,8 +918,10 @@ export class ReviewEngine {
       const whiteCounts = emptyCounts();
       const blackCounts = emptyCounts();
       let whiteAccSum = 0;
+      let whiteCpLossSum = 0;
       let whiteMoveCount = 0;
       let blackAccSum = 0;
+      let blackCpLossSum = 0;
       let blackMoveCount = 0;
 
       let prevFen = parsed.initialFen;
@@ -858,6 +952,13 @@ export class ReviewEngine {
         const moverWinBefore = move.color === 'w' ? prevWinWhite : 1 - prevWinWhite;
         const moverWinAfter = move.color === 'w' ? nextWinWhite : 1 - nextWinWhite;
         const loss = Math.max(0, moverWinBefore - moverWinAfter);
+        const moveCpLoss = clamp(
+          move.color === 'w'
+            ? prevEval.evalCp - nextEval.evalCp
+            : nextEval.evalCp - prevEval.evalCp,
+          0,
+          1000,
+        );
 
         let classification: MoveClassification;
         let isBookMove = false;
@@ -894,9 +995,9 @@ export class ReviewEngine {
             classification === 'best' &&
             prevEval.topLines.length >= 2 &&
             loss <= 0.01 &&
-            moverWinBefore < 0.9 &&
+            moverWinBefore < 0.85 &&
             moverWinAfter >= 0.65 &&
-            topGap >= 0.06 &&
+            topGap >= 0.1 &&
             isSacrificeCandidate(move.fen, move.uci)
           ) {
             classification = 'brilliant';
@@ -918,9 +1019,23 @@ export class ReviewEngine {
                     'blunder')))
           ) {
             classification = 'miss';
+          } else if (
+            isTrickyMove(
+              prevFen,
+              move.fen,
+              move.uci,
+              move.san,
+              move.color,
+              classification,
+              loss,
+              moverWinAfter,
+              nextEval,
+            )
+          ) {
+            classification = 'tricky';
           }
         }
-        const moveAccuracy = isBookMove ? 100 : lossToMoveAccuracy(loss);
+        const moveAccuracy = isBookMove ? 100 : lossToMoveAccuracy(loss, moveCpLoss);
         const bestMoveSan = uciToSan(prevFen, prevEval.bestMoveUci);
 
         const isErrorMove =
@@ -929,6 +1044,7 @@ export class ReviewEngine {
           classification === 'miss' ||
           classification === 'blunder';
         const refutationLine = isErrorMove ? nextEval.topLines[0] : undefined;
+        const bestPreLine = prevEval.topLines[0];
 
         const analyzed: AnalyzedMove = {
           ply: move.ply,
@@ -945,6 +1061,8 @@ export class ReviewEngine {
           expectedPointsLoss: Math.round(loss * 1000) / 1000,
           moveAccuracy,
           topLines: nextEval.topLines,
+          bestLineSan: bestPreLine ? bestPreLine.movesSan.slice(0, 6) : undefined,
+          bestLineUci: bestPreLine ? bestPreLine.movesUci.slice(0, 6) : undefined,
           refutationSan: refutationLine ? refutationLine.movesSan.slice(0, 4) : undefined,
           refutationUci: refutationLine ? refutationLine.movesUci.slice(0, 4) : undefined,
           threatUci: refutationLine ? (refutationLine.movesUci[0] ?? null) : null,
@@ -955,10 +1073,12 @@ export class ReviewEngine {
         if (move.color === 'w') {
           whiteCounts[classification] += 1;
           whiteAccSum += moveAccuracy;
+          whiteCpLossSum += moveCpLoss;
           whiteMoveCount += 1;
         } else {
           blackCounts[classification] += 1;
           blackAccSum += moveAccuracy;
+          blackCpLossSum += moveCpLoss;
           blackMoveCount += 1;
         }
 
@@ -972,12 +1092,20 @@ export class ReviewEngine {
         prevFen = move.fen;
         prevEval = nextEval;
         prevWinWhite = nextWinWhite;
+
+        if (options.yieldMs && options.yieldMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, options.yieldMs));
+        }
       }
 
       const whiteAccuracy =
         whiteMoveCount > 0 ? Math.round((whiteAccSum / whiteMoveCount) * 10) / 10 : 100;
       const blackAccuracy =
         blackMoveCount > 0 ? Math.round((blackAccSum / blackMoveCount) * 10) / 10 : 100;
+      const whiteAcpl =
+        whiteMoveCount > 0 ? Math.round((whiteCpLossSum / whiteMoveCount) * 10) / 10 : 0;
+      const blackAcpl =
+        blackMoveCount > 0 ? Math.round((blackCpLossSum / blackMoveCount) * 10) / 10 : 0;
 
       const result: ReviewAnalysisResult = {
         initialFen: parsed.initialFen,
@@ -986,6 +1114,8 @@ export class ReviewEngine {
         moves: analyzedMoves,
         whiteAccuracy,
         blackAccuracy,
+        whiteAcpl,
+        blackAcpl,
         estimatedWhiteElo: estimatePerformanceElo(whiteAccuracy, whiteCounts),
         estimatedBlackElo: estimatePerformanceElo(blackAccuracy, blackCounts),
         phaseAccuracy: computePhaseAccuracy(analyzedMoves),
@@ -996,7 +1126,9 @@ export class ReviewEngine {
         analyzedAt: new Date().toISOString(),
       };
 
-      writeCachedReview(cacheKey, result);
+      if (!options.skipCacheWrite) {
+        writeCachedReview(cacheKey, result);
+      }
       return result;
     } finally {
       options.signal?.removeEventListener('abort', onExternalAbort);
@@ -1019,6 +1151,8 @@ function buildRetryFeedback(
       return `Great find! ${triedSan} keeps nearly all of your advantage.`;
     case 'good':
       return `Solid choice! ${triedSan} is a playable improvement.`;
+    case 'tricky':
+      return `Tricky !? — ${triedSan} sets a sharp practical trap with only a narrow defense for your opponent.`;
     case 'inaccuracy':
       return bestMoveSan
         ? `${triedSan} is slightly imprecise. Look for a sharper idea like ${bestMoveSan}.`
@@ -1105,9 +1239,9 @@ export async function evaluateRetryMove(
       classification === 'best' &&
       beforeEval.topLines.length >= 2 &&
       loss <= 0.01 &&
-      moverWinBefore < 0.9 &&
+      moverWinBefore < 0.85 &&
       moverWinAfter >= 0.65 &&
-      topGap >= 0.06 &&
+      topGap >= 0.1 &&
       isSacrificeCandidate(fenAfter, request.triedUci)
     ) {
       classification = 'brilliant';
@@ -1124,6 +1258,20 @@ export async function evaluateRetryMove(
       moverWinBefore >= 0.68
     ) {
       classification = 'miss';
+    } else if (
+      isTrickyMove(
+        request.fenBefore,
+        fenAfter,
+        request.triedUci,
+        triedSan,
+        request.color,
+        classification,
+        loss,
+        moverWinAfter,
+        afterEval,
+      )
+    ) {
+      classification = 'tricky';
     }
 
     const bestMoveSan = uciToSan(request.fenBefore, effectiveBest);
@@ -1132,7 +1280,8 @@ export async function evaluateRetryMove(
       classification === 'great' ||
       classification === 'best' ||
       classification === 'excellent' ||
-      classification === 'good';
+      classification === 'good' ||
+      (classification === 'tricky' && loss <= 0.06);
 
     return {
       triedUci: request.triedUci,

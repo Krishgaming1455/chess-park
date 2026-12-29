@@ -3,11 +3,18 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { api, ApiError } from '../services/api';
-import type { ClaimRequest, LoginRequest, UserProfile } from '../types/contracts';
+import { wsClient } from '../services/ws';
+import type {
+  ClaimRequest,
+  LoginRequest,
+  RedeemHandoffResponse,
+  UserProfile,
+} from '../types/contracts';
 
 export type AuthModalTab = 'claim' | 'login';
 
@@ -17,12 +24,24 @@ interface AuthContextValue {
   error: string | null;
   authModalOpen: boolean;
   authModalTab: AuthModalTab;
+  switchDeviceOpen: boolean;
+  switchRedirectPath: string;
+  switchInitialTab: 'send' | 'receive';
   openAuthModal: (tab?: AuthModalTab) => void;
   closeAuthModal: () => void;
+  openSwitchDevice: (opts?: {
+    redirectPath?: string;
+    tab?: 'send' | 'receive';
+  }) => void;
+  closeSwitchDevice: () => void;
   refreshMe: () => Promise<void>;
   claimUsername: (payload: ClaimRequest) => Promise<UserProfile>;
   login: (payload: LoginRequest) => Promise<UserProfile>;
   logout: () => Promise<void>;
+  redeemHandoff: (payload: {
+    token?: string;
+    code?: string;
+  }) => Promise<RedeemHandoffResponse>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -33,13 +52,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalTab, setAuthModalTab] = useState<AuthModalTab>('claim');
+  const [switchDeviceOpen, setSwitchDeviceOpen] = useState<boolean>(false);
+  const [switchRedirectPath, setSwitchRedirectPath] = useState<string>('/');
+  const [switchInitialTab, setSwitchInitialTab] = useState<'send' | 'receive'>(
+    'send'
+  );
+  const lastUserIdRef = useRef<string | null>(null);
+
+  const syncUserAndWs = useCallback((profile: UserProfile | null) => {
+    const prevId = lastUserIdRef.current;
+    const nextId = profile?.id ?? null;
+    lastUserIdRef.current = nextId;
+    setUser(profile);
+    if (prevId && nextId && prevId !== nextId && wsClient.getStatus() !== 'disconnected') {
+      wsClient.reconnect();
+    }
+  }, []);
 
   const refreshMe = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const profile = await api.getMe();
-      setUser(profile);
+      syncUserAndWs(profile);
     } catch (err) {
       const message =
         err instanceof ApiError
@@ -49,7 +84,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [syncUserAndWs]);
 
   useEffect(() => {
     void refreshMe();
@@ -64,24 +99,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthModalOpen(false);
   }, []);
 
-  const claimUsername = useCallback(async (payload: ClaimRequest) => {
-    const profile = await api.claimUsername(payload);
-    setUser(profile);
-    setError(null);
-    return profile;
+  const openSwitchDevice = useCallback(
+    (opts?: { redirectPath?: string; tab?: 'send' | 'receive' }) => {
+      setSwitchRedirectPath(opts?.redirectPath || '/');
+      setSwitchInitialTab(opts?.tab || 'send');
+      setSwitchDeviceOpen(true);
+    },
+    []
+  );
+
+  const closeSwitchDevice = useCallback(() => {
+    setSwitchDeviceOpen(false);
   }, []);
 
-  const login = useCallback(async (payload: LoginRequest) => {
-    const profile = await api.login(payload);
-    setUser(profile);
-    setError(null);
-    return profile;
-  }, []);
+  const claimUsername = useCallback(
+    async (payload: ClaimRequest) => {
+      const profile = await api.claimUsername(payload);
+      syncUserAndWs(profile);
+      setError(null);
+      return profile;
+    },
+    [syncUserAndWs]
+  );
+
+  const login = useCallback(
+    async (payload: LoginRequest) => {
+      const profile = await api.login(payload);
+      syncUserAndWs(profile);
+      setError(null);
+      return profile;
+    },
+    [syncUserAndWs]
+  );
 
   const logout = useCallback(async () => {
     await api.logout();
     await refreshMe();
   }, [refreshMe]);
+
+  const redeemHandoff = useCallback(
+    async (payload: { token?: string; code?: string }) => {
+      const res = await api.redeemHandoff(payload);
+      syncUserAndWs(res.user);
+      setError(null);
+      return res;
+    },
+    [syncUserAndWs]
+  );
 
   return (
     <AuthContext.Provider
@@ -91,12 +155,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         error,
         authModalOpen,
         authModalTab,
+        switchDeviceOpen,
+        switchRedirectPath,
+        switchInitialTab,
         openAuthModal,
         closeAuthModal,
+        openSwitchDevice,
+        closeSwitchDevice,
         refreshMe,
         claimUsername,
         login,
         logout,
+        redeemHandoff,
       }}
     >
       {children}

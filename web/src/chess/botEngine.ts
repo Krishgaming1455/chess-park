@@ -43,6 +43,8 @@ export interface BotMoveRequest {
   engine?: BotEngineId;
   /** Bot's remaining clock time in milliseconds (optional; scales thinking delay). */
   botTimeMs?: number;
+  /** Skip artificial post-search thinking delay (e.g. Fast pace in Engine vs Engine). */
+  skipDelay?: boolean;
   /** Optional AbortSignal to cancel move computation. */
   signal?: AbortSignal;
 }
@@ -438,8 +440,10 @@ export class BotEngine {
     if (!request.fen && plyCount === 0) {
       const bookMove = pickWeighted(WHITE_OPENINGS);
       if (isLegalUci(chess, bookMove)) {
-        const delayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
-        await cancellableDelay(delayMs, request.signal);
+        if (!request.skipDelay) {
+          const delayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
+          await cancellableDelay(delayMs, request.signal);
+        }
         return {
           uci: bookMove,
           evalCp: 20,
@@ -454,8 +458,10 @@ export class BotEngine {
       if (responses) {
         const bookMove = pickWeighted(responses);
         if (isLegalUci(chess, bookMove)) {
-          const delayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
-          await cancellableDelay(delayMs, request.signal);
+          if (!request.skipDelay) {
+            const delayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
+            await cancellableDelay(delayMs, request.signal);
+          }
           return {
             uci: bookMove,
             evalCp: 0,
@@ -478,8 +484,10 @@ export class BotEngine {
     ) {
       const picked = legalMoves[Math.floor(Math.random() * legalMoves.length)];
       const randUci = `${picked.from}${picked.to}${picked.promotion ?? ''}`;
-      const delayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
-      await cancellableDelay(delayMs, request.signal);
+      if (!request.skipDelay) {
+        const delayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
+        await cancellableDelay(delayMs, request.signal);
+      }
       return {
         uci: randUci,
         evalCp: null,
@@ -506,15 +514,17 @@ export class BotEngine {
           throw new StockfishAbortedError();
         }
         if (patRes.uci && isLegalUci(chess, patRes.uci)) {
-          const elapsed = performance.now() - startedAt;
-          const targetDelay = computeTargetDelayMs(
-            cfg,
-            plyCount,
-            legalMoves.length,
-            request.botTimeMs,
-          );
-          if (targetDelay > elapsed) {
-            await cancellableDelay(targetDelay - elapsed, request.signal);
+          if (!request.skipDelay) {
+            const elapsed = performance.now() - startedAt;
+            const targetDelay = computeTargetDelayMs(
+              cfg,
+              plyCount,
+              legalMoves.length,
+              request.botTimeMs,
+            );
+            if (targetDelay > elapsed) {
+              await cancellableDelay(targetDelay - elapsed, request.signal);
+            }
           }
           return {
             uci: patRes.uci,
@@ -615,10 +625,12 @@ export class BotEngine {
     }
 
     // Natural thinking delay (subtract elapsed search time)
-    const targetDelayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
-    const elapsedMs = performance.now() - startedAt;
-    const remainingDelayMs = Math.max(0, targetDelayMs - elapsedMs);
-    await cancellableDelay(remainingDelayMs, request.signal);
+    if (!request.skipDelay) {
+      const targetDelayMs = computeTargetDelayMs(cfg, plyCount, legalMoves.length, request.botTimeMs);
+      const elapsedMs = performance.now() - startedAt;
+      const remainingDelayMs = Math.max(0, targetDelayMs - elapsedMs);
+      await cancellableDelay(remainingDelayMs, request.signal);
+    }
 
     return {
       uci: finalUci,

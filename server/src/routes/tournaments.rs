@@ -502,15 +502,37 @@ pub async fn submit_bot_match_result(
     };
 
     let validated_game_id: Option<String> = if let Some(ref gid) = req.game_id {
-        let owns_game: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM games WHERE id = ? AND opponent_type = 'bot' AND (white_id = ? OR black_id = ?)",
-        )
-        .bind(gid)
-        .bind(&user.id)
-        .bind(&user.id)
-        .fetch_optional(&state.pool)
-        .await?;
-        owns_game
+        let player_is_white = white_id.as_deref() == Some(user.id.as_str());
+        let side_cond = if player_is_white {
+            "white_id = ?"
+        } else {
+            "black_id = ?"
+        };
+        let query_sql = format!(
+            "SELECT g.id FROM games g
+             WHERE g.id = ?
+               AND g.opponent_type = 'bot'
+               AND g.{side_cond}
+               AND g.result = ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM tournament_matches tm
+                   WHERE tm.game_id = g.id AND tm.id != ?
+               )"
+        );
+        let owns_game: Option<String> = sqlx::query_scalar(&query_sql)
+            .bind(gid)
+            .bind(&user.id)
+            .bind(result)
+            .bind(&match_id)
+            .fetch_optional(&state.pool)
+            .await?;
+        let Some(valid_gid) = owns_game else {
+            return Err(AppError::bad_request(
+                "INVALID_GAME_LINK",
+                "Linked bot game does not match this tournament match",
+            ));
+        };
+        Some(valid_gid)
     } else {
         None
     };
@@ -585,6 +607,24 @@ pub async fn skip_tournament_match(
         ));
     }
 
+    sync_tournament_state_locked(&state.pool, &state.config, &state.realtime, &tournament_id)
+        .await?;
+
+    let match_game_id: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT game_id FROM tournament_matches WHERE id = ? AND tournament_id = ? AND status = 'active'",
+    )
+    .bind(&match_id)
+    .bind(&tournament_id)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    let Some(linked_game_id) = match_game_id else {
+        return Err(AppError::bad_request(
+            "INVALID_STATE",
+            "Match is not currently active",
+        ));
+    };
+
     let updated = sqlx::query(
         "UPDATE tournament_matches SET status = 'completed', result = 'aborted' WHERE id = ? AND tournament_id = ? AND status = 'active'",
     )
@@ -598,6 +638,10 @@ pub async fn skip_tournament_match(
             "INVALID_STATE",
             "Match is not currently active",
         ));
+    }
+
+    if let Some(gid) = linked_game_id {
+        let _ = state.realtime.abort_game_if_active(&gid).await;
     }
 
     let updated_live = {
@@ -648,6 +692,13 @@ pub async fn delete_tournament(
         ));
     }
 
+    let active_game_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT game_id FROM tournament_matches WHERE tournament_id = ? AND status = 'active' AND game_id IS NOT NULL",
+    )
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await?;
+
     let mut tx = state.pool.begin().await?;
     sqlx::query("DELETE FROM tournament_matches WHERE tournament_id = ?")
         .bind(&id)
@@ -666,6 +717,10 @@ pub async fn delete_tournament(
     {
         let mut map = state.realtime.bot_matches.write().await;
         map.retain(|_, v| v.tournament_id != id);
+    }
+
+    for gid in active_game_ids {
+        let _ = state.realtime.abort_game_if_active(&gid).await;
     }
 
     Ok(Json(serde_json::json!({ "deleted": true })))
@@ -691,6 +746,55 @@ pub async fn update_bot_match_state(
     Json(req): Json<UpdateBotMatchStateRequest>,
 ) -> Result<Json<BotMatchLiveState>, AppError> {
     let (_, user) = require_session_user(&state, &jar).await?;
+    let _guard = acquire_tournament_lock(&tournament_id).await;
+
+    let trimmed_fen = req.fen.trim();
+    if trimmed_fen.len() > 160
+        || shakmaty::fen::Fen::from_ascii(trimmed_fen.as_bytes()).is_err()
+    {
+        return Err(AppError::bad_request("INVALID_FEN", "Invalid FEN string"));
+    }
+
+    let last_move = match req.last_move {
+        Some(mv) => {
+            let t = mv.trim();
+            if t.is_empty() {
+                None
+            } else if t.len() <= 10 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
+                Some(t.to_string())
+            } else {
+                return Err(AppError::bad_request("INVALID_INPUT", "Invalid lastMove"));
+            }
+        }
+        None => None,
+    };
+
+    if req.san_moves.len() > 500 {
+        return Err(AppError::bad_request("TOO_MANY_MOVES", "Too many moves"));
+    }
+    let san_moves: Vec<String> = req
+        .san_moves
+        .into_iter()
+        .take(400)
+        .filter_map(|m| {
+            let clean: String = m
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(16)
+                .collect();
+            (!clean.is_empty()).then_some(clean)
+        })
+        .collect();
+
+    let validated_result = match req.result.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(r @ ("1-0" | "0-1" | "1/2-1/2" | "*")) => Some(r.to_string()),
+        Some(_) => {
+            return Err(AppError::bad_request("INVALID_RESULT", "Invalid result"));
+        }
+    };
+
     let row: Option<(Option<String>, Option<String>, i64, Option<i64>, String)> = sqlx::query_as(
         "SELECT white_id, black_id, is_bot_match, bot_level, status
          FROM tournament_matches
@@ -740,13 +844,7 @@ pub async fn update_bot_match_state(
     let status = req
         .status
         .filter(|s| s == "active" || s == "completed")
-        .unwrap_or_else(|| {
-            if match_status == "completed" {
-                "completed".to_string()
-            } else {
-                "active".to_string()
-            }
-        });
+        .unwrap_or_else(|| "active".to_string());
 
     let live = BotMatchLiveState {
         tournament_id,
@@ -755,9 +853,9 @@ pub async fn update_bot_match_state(
         black_name,
         time_control,
         bot_level,
-        fen: req.fen,
-        last_move: req.last_move,
-        san_moves: req.san_moves.into_iter().take(400).collect(),
+        fen: trimmed_fen.to_string(),
+        last_move,
+        san_moves,
         white_ms: req.white_ms.max(0),
         black_ms: req.black_ms.max(0),
         turn: if req.turn == "b" {
@@ -766,7 +864,7 @@ pub async fn update_bot_match_state(
             "w".to_string()
         },
         status,
-        result: req.result,
+        result: validated_result,
         updated_at_ms: Utc::now().timestamp_millis(),
     };
 
@@ -856,7 +954,7 @@ async fn activate_round_matches(
                 continue;
             }
 
-            sqlx::query("UPDATE tournament_matches SET status = 'active' WHERE id = ?")
+            sqlx::query("UPDATE tournament_matches SET status = 'active' WHERE id = ? AND status = 'pending'")
                 .bind(&match_id)
                 .execute(pool)
                 .await?;

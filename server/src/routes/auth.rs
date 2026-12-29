@@ -1,5 +1,8 @@
 use crate::{
-    auth::session::{claim_account, get_or_create_guest, login_account, logout_account},
+    auth::session::{
+        claim_account, create_device_handoff, get_or_create_guest, login_account, logout_account,
+        redeem_device_handoff, CreatedHandoff,
+    },
     middleware::client_ip::ClientIp,
     models::{AppError, UserProfile},
     AppState,
@@ -10,7 +13,7 @@ use axum::{
     Json,
 };
 use axum_extra::extract::cookie::CookieJar;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
 pub struct ClaimRequest {
@@ -22,6 +25,26 @@ pub struct ClaimRequest {
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateHandoffRequest {
+    pub redirect_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedeemHandoffRequest {
+    pub token: Option<String>,
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedeemHandoffResponse {
+    pub user: UserProfile,
+    pub redirect_path: String,
 }
 
 pub async fn me(
@@ -80,4 +103,37 @@ pub async fn logout(
 ) -> Result<(CookieJar, StatusCode), AppError> {
     let updated_jar = logout_account(&state, jar).await?;
     Ok((updated_jar, StatusCode::NO_CONTENT))
+}
+
+pub async fn create_handoff(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    jar: CookieJar,
+    body: Option<Json<CreateHandoffRequest>>,
+) -> Result<Json<CreatedHandoff>, AppError> {
+    let redirect = body.and_then(|b| b.0.redirect_path);
+    let created = create_device_handoff(&state, &jar, ip, redirect.as_deref()).await?;
+    Ok(Json(created))
+}
+
+pub async fn redeem_handoff(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(body): Json<RedeemHandoffRequest>,
+) -> Result<(CookieJar, Json<RedeemHandoffResponse>), AppError> {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let (user, redirect_path, updated_jar) = redeem_device_handoff(
+        &state,
+        jar,
+        ip,
+        ua,
+        body.token.as_deref(),
+        body.code.as_deref(),
+    )
+    .await?;
+    Ok((updated_jar, Json(RedeemHandoffResponse { user, redirect_path })))
 }

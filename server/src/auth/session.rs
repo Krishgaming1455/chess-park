@@ -7,9 +7,11 @@ use crate::{
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use chrono::{DateTime, Duration, Utc};
 use rand::{rngs::OsRng, Rng, RngCore};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{FromRow, SqlitePool};
 use std::net::IpAddr;
+use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
 
 pub const SESSION_COOKIE_NAME: &str = "cp_session";
@@ -483,4 +485,297 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
         }
         _ => false,
     }
+}
+
+const HANDOFF_TTL_SECS: i64 = 300;
+const HANDOFF_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedHandoff {
+    pub token: String,
+    pub code: String,
+    pub redirect_path: String,
+    pub expires_at: String,
+    pub ttl_seconds: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct DeviceHandoffRow {
+    id: String,
+    user_id: String,
+    redirect_path: String,
+    expires_at: String,
+    consumed_at: Option<String>,
+}
+
+fn sanitize_redirect_path(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return "/".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn generate_handoff_code() -> String {
+    let mut rng = OsRng;
+    let mut raw = String::with_capacity(8);
+    for _ in 0..8 {
+        let idx = rng.gen_range(0..HANDOFF_CODE_ALPHABET.len());
+        raw.push(HANDOFF_CODE_ALPHABET[idx] as char);
+    }
+    format!("{}-{}", &raw[..4], &raw[4..])
+}
+
+fn normalize_handoff_code(input: &str) -> Option<String> {
+    let normalized: String = input
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\n' | '\r'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if normalized.len() != 8
+        || !normalized
+            .bytes()
+            .all(|b| HANDOFF_CODE_ALPHABET.contains(&b))
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+async fn check_handoff_rate_limit(
+    state: &AppState,
+    client_ip: IpAddr,
+    is_redeem: bool,
+    max_per_min: u32,
+) -> Result<(), AppError> {
+    let mut map = state.handoff_rate_limits.lock().await;
+    let now = Instant::now();
+    if map.len() > 4096 {
+        map.retain(|_, (started, _)| now.duration_since(*started) < StdDuration::from_secs(120));
+    }
+    let entry = map.entry((client_ip, is_redeem)).or_insert((now, 0));
+    if now.duration_since(entry.0) >= StdDuration::from_secs(60) {
+        *entry = (now, 1);
+        return Ok(());
+    }
+    if entry.1 >= max_per_min {
+        return Err(AppError::too_many_requests(
+            "RATE_LIMITED",
+            "Too many device transfer attempts. Please wait a minute.",
+        ));
+    }
+    entry.1 += 1;
+    Ok(())
+}
+
+pub async fn create_device_handoff(
+    state: &AppState,
+    jar: &CookieJar,
+    client_ip: IpAddr,
+    redirect_path: Option<&str>,
+) -> Result<CreatedHandoff, AppError> {
+    check_handoff_rate_limit(state, client_ip, false, 20).await?;
+    let (_session, user) = require_session_user(state, jar).await?;
+    let clean_redirect = sanitize_redirect_path(redirect_path);
+
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let expires_str = (now + Duration::seconds(HANDOFF_TTL_SECS)).to_rfc3339();
+
+    // Prune expired rows and cap unconsumed active codes per user
+    sqlx::query("DELETE FROM device_handoffs WHERE expires_at <= ? OR consumed_at IS NOT NULL")
+        .bind(&now_str)
+        .execute(&state.pool)
+        .await?;
+    sqlx::query(
+        "DELETE FROM device_handoffs
+         WHERE id IN (
+             SELECT id FROM device_handoffs
+             WHERE user_id = ? AND consumed_at IS NULL
+             ORDER BY created_at DESC LIMIT -1 OFFSET 4
+         )",
+    )
+    .bind(&user.id)
+    .execute(&state.pool)
+    .await?;
+
+    let mut raw_token = generate_raw_token();
+    let mut formatted_code = generate_handoff_code();
+    let mut created = false;
+    for _ in 0..5 {
+        let id = Uuid::new_v4().to_string();
+        let token_hash = hash_token(&raw_token);
+        let compact_code: String = formatted_code.chars().filter(|&c| c != '-').collect();
+        let code_hash = hash_token(&format!("code:{compact_code}"));
+
+        let res = sqlx::query(
+            "INSERT INTO device_handoffs (id, user_id, token_hash, code_hash, redirect_path, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&user.id)
+        .bind(&token_hash)
+        .bind(&code_hash)
+        .bind(&clean_redirect)
+        .bind(&now_str)
+        .bind(&expires_str)
+        .execute(&state.pool)
+        .await;
+
+        match res {
+            Ok(_) => {
+                created = true;
+                break;
+            }
+            Err(err) if is_unique_violation(&err) => {
+                raw_token = generate_raw_token();
+                formatted_code = generate_handoff_code();
+                continue;
+            }
+            Err(err) => return Err(AppError::Database(err)),
+        }
+    }
+
+    if !created {
+        return Err(AppError::Internal(
+            "failed to create unique device transfer code".to_string(),
+        ));
+    }
+
+    Ok(CreatedHandoff {
+        token: raw_token,
+        code: formatted_code,
+        redirect_path: clean_redirect,
+        expires_at: expires_str,
+        ttl_seconds: HANDOFF_TTL_SECS,
+    })
+}
+
+pub async fn redeem_device_handoff(
+    state: &AppState,
+    jar: CookieJar,
+    client_ip: IpAddr,
+    user_agent: Option<&str>,
+    token: Option<&str>,
+    code: Option<&str>,
+) -> Result<(UserProfile, String, CookieJar), AppError> {
+    check_handoff_rate_limit(state, client_ip, true, 10).await?;
+
+    let token_clean = token.map(str::trim).filter(|s| !s.is_empty());
+    let code_clean = code.map(str::trim).filter(|s| !s.is_empty());
+
+    let row_opt: Option<DeviceHandoffRow> = if let Some(tok) = token_clean {
+        if tok.len() > 128 {
+            return Err(AppError::bad_request(
+                "INVALID_HANDOFF",
+                "Invalid transfer link",
+            ));
+        }
+        let th = hash_token(tok);
+        sqlx::query_as("SELECT id, user_id, redirect_path, expires_at, consumed_at FROM device_handoffs WHERE token_hash = ?")
+            .bind(&th)
+            .fetch_optional(&state.pool)
+            .await?
+    } else if let Some(raw_code) = code_clean {
+        let Some(norm) = normalize_handoff_code(raw_code) else {
+            return Err(AppError::bad_request(
+                "INVALID_HANDOFF_CODE",
+                "Enter the 8-character transfer code (e.g. ABCD-EFGH)",
+            ));
+        };
+        let ch = hash_token(&format!("code:{norm}"));
+        sqlx::query_as("SELECT id, user_id, redirect_path, expires_at, consumed_at FROM device_handoffs WHERE code_hash = ?")
+            .bind(&ch)
+            .fetch_optional(&state.pool)
+            .await?
+    } else {
+        return Err(AppError::bad_request(
+            "MISSING_HANDOFF",
+            "Transfer token or code is required",
+        ));
+    };
+
+    let Some(row) = row_opt else {
+        return Err(AppError::unauthorized(
+            "INVALID_HANDOFF",
+            "Transfer code is invalid, expired, or already used",
+        ));
+    };
+
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let is_expired = DateTime::parse_from_rfc3339(&row.expires_at)
+        .map(|dt| dt.with_timezone(&Utc) <= now)
+        .unwrap_or(true);
+    if row.consumed_at.is_some() || is_expired {
+        return Err(AppError::unauthorized(
+            "HANDOFF_EXPIRED",
+            "Transfer code is expired or has already been used",
+        ));
+    }
+
+    // Consume atomically so concurrent redeems cannot both succeed
+    let consumed = sqlx::query(
+        "UPDATE device_handoffs
+         SET consumed_at = ?
+         WHERE id = ? AND consumed_at IS NULL AND expires_at > ?",
+    )
+    .bind(&now_str)
+    .bind(&row.id)
+    .bind(&now_str)
+    .execute(&state.pool)
+    .await?;
+
+    if consumed.rows_affected() != 1 {
+        return Err(AppError::unauthorized(
+            "HANDOFF_EXPIRED",
+            "Transfer code has already been used or expired",
+        ));
+    }
+
+    let user: UserRow = sqlx::query_as("SELECT * FROM users WHERE id = ?")
+        .bind(&row.user_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "Account no longer exists"))?;
+
+    // Only delete this receiving device's old cookie session, keeping the source device connected
+    if let Some(old_cookie) = jar.get(SESSION_COOKIE_NAME) {
+        let old_hash = hash_token(old_cookie.value());
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(&old_hash)
+            .execute(&state.pool)
+            .await?;
+    }
+
+    let ip_str = client_ip.to_string();
+    sqlx::query("UPDATE users SET last_ip = ?, last_ua = ?, last_seen_at = ? WHERE id = ?")
+        .bind(&ip_str)
+        .bind(user_agent)
+        .bind(&now_str)
+        .bind(&user.id)
+        .execute(&state.pool)
+        .await?;
+
+    let raw_session_token = generate_raw_token();
+    create_session_row(
+        &state.pool,
+        &user.id,
+        &raw_session_token,
+        &ip_str,
+        user_agent,
+        now,
+        state.config.session_ttl_days,
+    )
+    .await?;
+
+    let updated_jar = jar.add(build_session_cookie(raw_session_token, &state.config));
+    Ok((UserProfile::from(user), row.redirect_path, updated_jar))
 }

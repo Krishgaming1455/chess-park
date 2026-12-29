@@ -6,7 +6,7 @@ import {
   useState,
   type ChangeEvent,
 } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { Chess } from 'chess.js';
 import type { DrawShape } from 'chessground/draw';
 import type { Key } from 'chessground/types';
@@ -20,6 +20,7 @@ import {
   ChevronRight,
   Cpu,
   FileText,
+  GitBranch,
   Globe,
   Info,
   Loader2,
@@ -27,6 +28,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Search,
   SearchCheck,
   Share2,
   Square,
@@ -52,6 +54,7 @@ import {
   type AnalyzedMove,
   type MoveClassification,
   type ParsedGameInput,
+  type PositionEval,
   type RetryMoveResult,
   type ReviewAnalysisResult,
 } from '../chess/reviewEngine';
@@ -105,6 +108,12 @@ const CLASS_BADGE: Record<
     symbol: '✓',
     hex: '#38bdf8',
   },
+  tricky: {
+    label: 'Tricky !?',
+    className: 'bg-purple-500/20 text-purple-300 border-purple-400/40',
+    symbol: '!?',
+    hex: '#a855f7',
+  },
   book: {
     label: 'Book',
     className: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
@@ -151,9 +160,70 @@ function formatPhaseScore(score: number | null): string {
   return score === null ? '—' : `${score.toFixed(0)}%`;
 }
 
+interface FollowUpStep {
+  uci: string;
+  san: string;
+  fen: string;
+  plyOffset: number;
+  moveNumber: number;
+  color: 'w' | 'b';
+}
+
+interface FollowUpTreeState {
+  anchorPly: number;
+  activeBranch: 'followup' | 'best';
+  cursor: number;
+  fenBefore: string;
+  fenAfter: string;
+  anchorSan: string;
+  anchorColor: 'w' | 'b';
+  anchorBestMoveSan: string | null;
+  anchorClassification: MoveClassification;
+  followupMoves: FollowUpStep[];
+  bestMoves: FollowUpStep[];
+}
+
+function buildVariationSteps(startFen: string, ucis: string[]): FollowUpStep[] {
+  const steps: FollowUpStep[] = [];
+  let chess: Chess;
+  try {
+    chess = new Chess(startFen);
+  } catch {
+    return steps;
+  }
+  const fullmoveRaw = Number(startFen.split(' ')[5] ?? '1');
+  let moveNumber = Number.isFinite(fullmoveRaw) && fullmoveRaw > 0 ? fullmoveRaw : 1;
+  for (let i = 0; i < ucis.length; i++) {
+    const uci = ucis[i];
+    if (!uci || uci.length < 4) break;
+    const color = chess.turn();
+    try {
+      const m = chess.move({
+        from: uci.slice(0, 2),
+        to: uci.slice(2, 4),
+        promotion: uci.length > 4 ? uci[4] : undefined,
+      });
+      steps.push({
+        uci,
+        san: m.san,
+        fen: chess.fen(),
+        plyOffset: i + 1,
+        moveNumber,
+        color,
+      });
+      if (color === 'b') moveNumber += 1;
+    } catch {
+      break;
+    }
+  }
+  return steps;
+}
+
 export function ReviewPage() {
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const gameIdParam = searchParams.get('gameId');
+  const fenParam = searchParams.get('fen');
   const { prefs, setTutorVoiceEnabled } = usePreferences();
   const { user } = useAuth();
   const teacherVoice = prefs.tutorVoiceEnabled;
@@ -173,11 +243,20 @@ export function ReviewPage() {
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
 
   const [analyzing, setAnalyzing] = useState(false);
-  const [analysisSpeed, setAnalysisSpeed] = useState<'fast' | 'deep'>('fast');
+  const [analysisDepth, setAnalysisDepth] = useState<12 | 15 | 18 | 20>(12);
+  const [ecoYield, setEcoYield] = useState(false);
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
   const [partialMoves, setPartialMoves] = useState<AnalyzedMove[]>([]);
   const [analysis, setAnalysis] = useState<ReviewAnalysisResult | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [positionEval, setPositionEval] = useState<PositionEval | null>(null);
+  const [positionEvaluating, setPositionEvaluating] = useState(false);
+
+  const [fenSearchLoading, setFenSearchLoading] = useState(false);
+  const [fenSearchError, setFenSearchError] = useState<string | null>(null);
+  const [fenSearchResults, setFenSearchResults] = useState<
+    CompletedGameSummary[] | null
+  >(null);
 
   // External import (Lichess / Chess.com)
   const [showExternal, setShowExternal] = useState(false);
@@ -192,6 +271,7 @@ export function ReviewPage() {
   const [retryEvaluating, setRetryEvaluating] = useState(false);
   const [retryResult, setRetryResult] = useState<RetryMoveResult | null>(null);
   const [showThreatArrow, setShowThreatArrow] = useState(true);
+  const [followUpTree, setFollowUpTree] = useState<FollowUpTreeState | null>(null);
   const [exploreMoves, setExploreMoves] = useState<
     {
       uci: string;
@@ -203,25 +283,39 @@ export function ReviewPage() {
   >([]);
 
   useEffect(() => {
+    exploreAbortRef.current?.abort();
     setExploreMoves([]);
+    setFollowUpTree(null);
   }, [currentPly, retryPly]);
+
+  useEffect(() => {
+    if (retryPly === null) {
+      retryAbortRef.current?.abort();
+      setRetryEvaluating(false);
+    }
+  }, [retryPly]);
 
   const deviceProfile = useMemo(() => detectDeviceAiProfile(), []);
   const devicePillText = useMemo(
     () => formatDeviceAiPill(deviceProfile),
     [deviceProfile],
   );
-  const devicePillTitle = `Local WASM AI: ${deviceProfile.label} (${deviceProfile.cores} cores${deviceProfile.memoryGb ? `, ${deviceProfile.memoryGb} GB RAM` : ''}, ${deviceProfile.hashMb} MB Hash)`;
+  const devicePillTitle = `100% Client-side WASM AI (0% host CPU): ${deviceProfile.label} (${deviceProfile.cores} cores${deviceProfile.memoryGb ? `, ${deviceProfile.memoryGb} GB RAM` : ''}, ${deviceProfile.hashMb} MB Hash)`;
 
   const engineRef = useRef<ReviewEngine | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const retryAbortRef = useRef<AbortController | null>(null);
+  const exploreAbortRef = useRef<AbortController | null>(null);
+  const fenSearchReqRef = useRef(0);
+  const shareTimerRef = useRef<number | null>(null);
+  const consumedStatePgnRef = useRef<string | null>(null);
 
   useEffect(() => {
     coachVoice.setEnabled(teacherVoice);
   }, [teacherVoice]);
 
   useEffect(() => {
-    if (parsed || gameIdParam) return;
+    if (parsed || gameIdParam || fenParam) return;
     let cancelled = false;
     setRecentLoading(true);
     api
@@ -240,11 +334,16 @@ export function ReviewPage() {
     return () => {
       cancelled = true;
     };
-  }, [parsed, gameIdParam]);
+  }, [parsed, gameIdParam, fenParam]);
 
   useEffect(() => {
     return () => {
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
+      }
       abortRef.current?.abort();
+      retryAbortRef.current?.abort();
+      exploreAbortRef.current?.abort();
       engineRef.current?.terminate();
       engineRef.current = null;
     };
@@ -252,13 +351,23 @@ export function ReviewPage() {
 
   const loadSource = useCallback((source: string | string[]) => {
     abortRef.current?.abort();
+    retryAbortRef.current?.abort();
+    exploreAbortRef.current?.abort();
+    fenSearchReqRef.current += 1;
     setAnalyzing(false);
     setProgress(null);
     setPartialMoves([]);
     setAnalysis(null);
     setAnalysisError(null);
+    setPositionEval(null);
+    setPositionEvaluating(false);
     setRetryPly(null);
+    setRetryEvaluating(false);
     setRetryResult(null);
+    setExploreMoves([]);
+    setFenSearchResults(null);
+    setFenSearchError(null);
+    setFenSearchLoading(false);
     try {
       const p = parseGameInput(source);
       if (p.moves.length === 0) {
@@ -279,6 +388,18 @@ export function ReviewPage() {
       setRawSource(null);
     }
   }, []);
+
+  useEffect(() => {
+    if (gameIdParam || fenParam) return;
+    const statePgn = (location.state as { pgn?: unknown } | null)?.pgn;
+    if (typeof statePgn === 'string' && statePgn.trim()) {
+      if (consumedStatePgnRef.current === statePgn) return;
+      consumedStatePgnRef.current = statePgn;
+      setGameDetail(null);
+      setPgnInput(statePgn);
+      loadSource(statePgn);
+    }
+  }, [location.state, gameIdParam, fenParam, loadSource]);
 
   useEffect(() => {
     if (!gameIdParam) return;
@@ -313,6 +434,92 @@ export function ReviewPage() {
     };
   }, [gameIdParam, loadSource]);
 
+  useEffect(() => {
+    if (gameIdParam || !fenParam) return;
+    const trimmed = fenParam.trim();
+    if (!trimmed) return;
+
+    abortRef.current?.abort();
+    retryAbortRef.current?.abort();
+    exploreAbortRef.current?.abort();
+    fenSearchReqRef.current += 1;
+    setAnalyzing(false);
+    setProgress(null);
+    setPartialMoves([]);
+    setAnalysis(null);
+    setAnalysisError(null);
+    setRetryPly(null);
+    setRetryEvaluating(false);
+    setRetryResult(null);
+    setExploreMoves([]);
+    setFenSearchResults(null);
+    setFenSearchError(null);
+    setFenSearchLoading(false);
+    setGameDetail(null);
+    setPgnInput('');
+
+    let normalizedFen: string;
+    try {
+      normalizedFen = new Chess(trimmed).fen();
+    } catch {
+      try {
+        if (trimmed.split(/\s+/).length === 4) {
+          normalizedFen = new Chess(`${trimmed} 0 1`).fen();
+        } else {
+          throw new Error('Invalid FEN');
+        }
+      } catch {
+        setLoadError('Invalid FEN parameter.');
+        setParsed(null);
+        setRawSource(null);
+        setPositionEval(null);
+        return;
+      }
+    }
+
+    setParsed({
+      initialFen: normalizedFen,
+      moves: [],
+      headers: { FEN: normalizedFen, SetUp: '1' },
+    });
+    setRawSource(`[SetUp "1"]\n[FEN "${normalizedFen}"]\n*`);
+    setCurrentPly(0);
+    setLoadError(null);
+    setPositionEval(null);
+    setOrientation(normalizedFen.split(' ')[1] === 'b' ? 'black' : 'white');
+
+    let cancelled = false;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setPositionEvaluating(true);
+
+    if (!engineRef.current || engineRef.current.isTerminated()) {
+      engineRef.current = new ReviewEngine();
+    }
+    engineRef.current
+      .evaluatePosition(normalizedFen, 10, 250, controller.signal)
+      .then((ev) => {
+        if (!cancelled && !controller.signal.aborted) {
+          setPositionEval(ev);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && !(err instanceof StockfishAbortedError)) {
+          setAnalysisError(
+            err instanceof Error ? err.message : 'Position evaluation failed.',
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPositionEvaluating(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [fenParam, gameIdParam]);
+
   const totalPlies = parsed?.moves.length ?? 0;
   const [showFormulaInfo, setShowFormulaInfo] = useState(false);
 
@@ -339,6 +546,46 @@ export function ReviewPage() {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'TEXTAREA' || tag === 'INPUT') return;
       if (retryPly !== null) return;
+
+      if (followUpTree && exploreMoves.length === 0) {
+        const steps =
+          followUpTree.activeBranch === 'best'
+            ? followUpTree.bestMoves
+            : followUpTree.followupMoves;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          if (followUpTree.cursor > 1) {
+            setFollowUpTree((prev) =>
+              prev ? { ...prev, cursor: Math.max(0, prev.cursor - 1) } : null
+            );
+          } else {
+            setFollowUpTree(null);
+          }
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setFollowUpTree((prev) =>
+            prev
+              ? { ...prev, cursor: Math.min(steps.length, prev.cursor + 1) }
+              : null
+          );
+          return;
+        }
+        if (e.key === 'Home' || e.key === 'Escape') {
+          e.preventDefault();
+          setFollowUpTree(null);
+          return;
+        }
+        if (e.key === 'End') {
+          e.preventDefault();
+          setFollowUpTree((prev) =>
+            prev ? { ...prev, cursor: steps.length } : null
+          );
+          return;
+        }
+      }
+
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setCurrentPly((p) => Math.max(0, p - 1));
@@ -355,7 +602,7 @@ export function ReviewPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [totalPlies, retryPly]);
+  }, [totalPlies, retryPly, followUpTree, exploreMoves.length]);
 
   const handleAnalyze = async () => {
     if (!rawSource || analyzing) return;
@@ -366,18 +613,47 @@ export function ReviewPage() {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const analysisYieldMs = ecoYield ? 45 : 0;
+
+    if (totalPlies === 0 && parsed) {
+      setPositionEvaluating(true);
+      setAnalysisError(null);
+      try {
+        const ev = await engineRef.current.evaluatePosition(
+          parsed.initialFen,
+          analysisDepth,
+          undefined,
+          controller.signal,
+        );
+        if (!controller.signal.aborted) {
+          setPositionEval(ev);
+        }
+      } catch (err) {
+        if (err instanceof StockfishAbortedError) return;
+        setAnalysisError(
+          err instanceof Error ? err.message : 'Position evaluation failed.',
+        );
+      } finally {
+        setPositionEvaluating(false);
+      }
+      return;
+    }
+
+    const isReanalyze = analysis !== null;
     setAnalyzing(true);
     setAnalysisError(null);
     setAnalysis(null);
     setPartialMoves([]);
     setRetryPly(null);
     setRetryResult(null);
+    setFollowUpTree(null);
     setProgress({ completedPlies: 0, totalPlies, percent: 0 });
 
     try {
       const result = await engineRef.current.startAnalysis(rawSource, {
-        depth: analysisSpeed === 'fast' ? 10 : 13,
-        movetimeMs: analysisSpeed === 'fast' ? 220 : 420,
+        depth: analysisDepth,
+        yieldMs: analysisYieldMs,
+        bypassCache: isReanalyze,
         signal: controller.signal,
         onProgress: (prog) => {
           setProgress(prog);
@@ -467,10 +743,121 @@ export function ReviewPage() {
 
   const latestExplore =
     exploreMoves.length > 0 ? exploreMoves[exploreMoves.length - 1] : null;
-  const displayFen = latestExplore ? latestExplore.fen : baseDisplayFen;
+  const followUpActiveSteps = followUpTree
+    ? followUpTree.activeBranch === 'best'
+      ? followUpTree.bestMoves
+      : followUpTree.followupMoves
+    : [];
+  const followUpStep =
+    followUpTree && followUpTree.cursor > 0
+      ? (followUpActiveSteps[followUpTree.cursor - 1] ?? null)
+      : null;
+  const followUpBaseFen = followUpTree
+    ? followUpStep
+      ? followUpStep.fen
+      : followUpTree.activeBranch === 'best'
+        ? followUpTree.fenBefore
+        : followUpTree.fenAfter
+    : baseDisplayFen;
+  const displayFen = latestExplore
+    ? latestExplore.fen
+    : followUpTree
+      ? followUpBaseFen
+      : baseDisplayFen;
+
+  const openFollowUpTree = useCallback(
+    (analyzed: AnalyzedMove, preferredBranch: 'followup' | 'best' = 'followup') => {
+      if (!parsed) return;
+      const fenBefore =
+        analyzed.ply > 1
+          ? (parsed.moves[analyzed.ply - 2]?.fen ?? parsed.initialFen)
+          : parsed.initialFen;
+      const fenAfter = analyzed.fen;
+      const isErr =
+        analyzed.classification === 'inaccuracy' ||
+        analyzed.classification === 'mistake' ||
+        analyzed.classification === 'miss' ||
+        analyzed.classification === 'blunder';
+      const followupUcis =
+        isErr && analyzed.refutationUci?.length
+          ? analyzed.refutationUci
+          : (analyzed.topLines?.[0]?.movesUci ?? []);
+      const followupMoves = buildVariationSteps(fenAfter, followupUcis);
+      const bestUcis = analyzed.bestLineUci ?? [];
+      const bestMoves =
+        bestUcis.length > 0 ? buildVariationSteps(fenBefore, bestUcis) : [];
+
+      const activeBranch: 'followup' | 'best' =
+        preferredBranch === 'best' && bestMoves.length > 0
+          ? 'best'
+          : followupMoves.length > 0
+            ? 'followup'
+            : 'best';
+      const initialSteps =
+        activeBranch === 'best' ? bestMoves : followupMoves;
+      if (initialSteps.length === 0) return;
+
+      exploreAbortRef.current?.abort();
+      setExploreMoves([]);
+      setRetryPly(null);
+      setRetryResult(null);
+      setFollowUpTree({
+        anchorPly: analyzed.ply,
+        activeBranch,
+        cursor: 1,
+        fenBefore,
+        fenAfter,
+        anchorSan: analyzed.san,
+        anchorColor: analyzed.color,
+        anchorBestMoveSan: analyzed.bestMoveSan,
+        anchorClassification: analyzed.classification,
+        followupMoves,
+        bestMoves,
+      });
+      soundService.play('move');
+    },
+    [parsed],
+  );
+
+  useEffect(() => {
+    fenSearchReqRef.current += 1;
+    setFenSearchLoading(false);
+    setFenSearchResults(null);
+    setFenSearchError(null);
+  }, [displayFen]);
+
+  const handleFindGamesByFen = async () => {
+    if (fenSearchLoading) return;
+    const reqId = ++fenSearchReqRef.current;
+    setFenSearchLoading(true);
+    setFenSearchError(null);
+    try {
+      const matches = await api.searchGamesByFen(displayFen);
+      if (reqId !== fenSearchReqRef.current) return;
+      setFenSearchResults(matches);
+    } catch (err) {
+      if (reqId !== fenSearchReqRef.current) return;
+      setFenSearchError(
+        err instanceof ApiError ? err.message : 'Failed to search games.',
+      );
+      setFenSearchResults(null);
+    } finally {
+      if (reqId === fenSearchReqRef.current) {
+        setFenSearchLoading(false);
+      }
+    }
+  };
 
   const turnColor: 'white' | 'black' =
     displayFen.split(' ')[1] === 'b' ? 'black' : 'white';
+
+  const displayInCheck = useMemo(() => {
+    try {
+      return new Chess(displayFen).inCheck();
+    } catch {
+      return false;
+    }
+  }, [displayFen]);
 
   const movableColor: 'white' | 'black' | undefined =
     retryPly !== null && retryTarget && !retryEvaluating
@@ -487,7 +874,7 @@ export function ReviewPage() {
     const stepIndex = exploreMoves.length;
     const knownBest =
       stepIndex === 0
-        ? (nextAnalyzed?.bestMoveUci ?? null)
+        ? (nextAnalyzed?.bestMoveUci ?? positionEval?.bestMoveUci ?? null)
         : (latestExplore?.result?.afterBestMoveUci ?? null);
 
     let san = triedUci;
@@ -519,6 +906,10 @@ export function ReviewPage() {
     if (!engineRef.current || engineRef.current.isTerminated()) {
       engineRef.current = new ReviewEngine();
     }
+    exploreAbortRef.current?.abort();
+    const controller = new AbortController();
+    exploreAbortRef.current = controller;
+
     setExploreMoves((prev) => [
       ...prev,
       {
@@ -537,7 +928,9 @@ export function ReviewPage() {
         bestMoveUci: knownBest,
         triedUci,
         color: moverColor,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       setExploreMoves((prev) =>
         prev.map((step, idx) =>
           idx === stepIndex && step.uci === triedUci
@@ -546,14 +939,19 @@ export function ReviewPage() {
         ),
       );
     } catch (err) {
-      if (!(err instanceof StockfishAbortedError)) {
-        setExploreMoves((prev) =>
-          prev.map((step, idx) =>
-            idx === stepIndex && step.uci === triedUci
-              ? { ...step, evaluating: false }
-              : step,
-          ),
-        );
+      if (controller.signal.aborted || err instanceof StockfishAbortedError) {
+        return;
+      }
+      setExploreMoves((prev) =>
+        prev.map((step, idx) =>
+          idx === stepIndex && step.uci === triedUci
+            ? { ...step, evaluating: false }
+            : step,
+        ),
+      );
+    } finally {
+      if (exploreAbortRef.current === controller) {
+        exploreAbortRef.current = null;
       }
     }
   };
@@ -563,6 +961,9 @@ export function ReviewPage() {
     if (!engineRef.current || engineRef.current.isTerminated()) {
       engineRef.current = new ReviewEngine();
     }
+    retryAbortRef.current?.abort();
+    const controller = new AbortController();
+    retryAbortRef.current = controller;
     setRetryEvaluating(true);
     setRetryResult(null);
     try {
@@ -571,13 +972,19 @@ export function ReviewPage() {
         bestMoveUci: retryTarget.bestMoveUci,
         triedUci,
         color: retryTarget.color,
+        signal: controller.signal,
       });
-      setRetryResult(res);
+      if (!controller.signal.aborted) {
+        setRetryResult(res);
+      }
     } catch (err) {
-      if (!(err instanceof StockfishAbortedError)) {
+      if (!controller.signal.aborted && !(err instanceof StockfishAbortedError)) {
         setAnalysisError('Failed to evaluate retry move.');
       }
     } finally {
+      if (retryAbortRef.current === controller) {
+        retryAbortRef.current = null;
+      }
       setRetryEvaluating(false);
     }
   };
@@ -618,8 +1025,24 @@ export function ReviewPage() {
       return [];
     }
 
+    if (followUpTree) {
+      const upcoming = followUpActiveSteps[followUpTree.cursor];
+      if (upcoming && upcoming.uci.length >= 4) {
+        return [
+          {
+            orig: upcoming.uci.slice(0, 2) as Key,
+            dest: upcoming.uci.slice(2, 4) as Key,
+            brush: 'green',
+          },
+        ];
+      }
+      return [];
+    }
+
     const shapes: DrawShape[] = [];
-    const bestUci = nextAnalyzed?.bestMoveUci;
+    const bestUci =
+      nextAnalyzed?.bestMoveUci ??
+      (totalPlies === 0 ? positionEval?.bestMoveUci : undefined);
     if (bestUci && bestUci.length >= 4) {
       shapes.push({
         orig: bestUci.slice(0, 2) as Key,
@@ -644,7 +1067,11 @@ export function ReviewPage() {
     retryResult,
     retryTarget?.bestMoveUci,
     latestExplore,
+    followUpTree,
+    followUpActiveSteps,
     nextAnalyzed?.bestMoveUci,
+    totalPlies,
+    positionEval?.bestMoveUci,
     showThreatArrow,
     currentAnalyzed?.threatUci,
   ]);
@@ -655,7 +1082,7 @@ export function ReviewPage() {
     ? latestExplore.result.evalCp
     : evalAnalyzed
       ? evalAnalyzed.evalCp
-      : (analysis?.initialEvalCp ?? 20);
+      : (analysis?.initialEvalCp ?? positionEval?.evalCp ?? 20);
 
   useEffect(() => {
     if (!teacherVoice || !currentAnalyzed) return;
@@ -685,7 +1112,7 @@ export function ReviewPage() {
     ? latestExplore.result.evalMate
     : evalAnalyzed
       ? evalAnalyzed.evalMate
-      : (analysis?.initialEvalMate ?? null);
+      : (analysis?.initialEvalMate ?? positionEval?.evalMate ?? null);
 
   const movePairs = useMemo(() => {
     if (!parsed) return [];
@@ -724,7 +1151,9 @@ export function ReviewPage() {
     const name = isWhite ? whiteName : blackName;
     const rating = isWhite ? whiteRating : blackRating;
     const playerSummary = isWhite ? gameDetail?.white : gameDetail?.black;
-    const isRealUser = gameDetail && !playerSummary?.isBot;
+    const isRealUser = Boolean(
+      gameDetail && playerSummary?.id && !playerSummary?.isBot
+    );
     const resultStr = gameDetail?.result ?? parsed?.headers.Result;
     const isWinner =
       (isWhite && resultStr === '1-0') || (!isWhite && resultStr === '0-1');
@@ -780,9 +1209,9 @@ export function ReviewPage() {
       currentAnalyzed.classification === 'blunder');
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       {/* PGN / Game Loader */}
-      <section className="rounded-xl border border-border-subtle bg-surface-panel p-4 sm:p-5 space-y-3">
+      <section className="min-w-0 rounded-xl border border-border-subtle bg-surface-panel p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <SearchCheck className="h-5 w-5 text-accent" />
@@ -801,39 +1230,57 @@ export function ReviewPage() {
               </div>
               <p className="text-xs text-ink-secondary">
                 {parsed
-                  ? `${whiteName} vs ${blackName} (${totalPlies} plies)`
+                  ? totalPlies > 0
+                    ? `${whiteName} vs ${blackName} (${totalPlies} plies)`
+                    : 'Custom position — play moves on the board to explore engine lines'
                   : 'Load a completed game, paste PGN, or import from Lichess / Chess.com.'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg border border-border-subtle bg-surface-elevated p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setAnalysisSpeed('fast')}
-                disabled={analyzing}
-                className={`min-h-[38px] rounded-md px-3 py-1 font-medium cursor-pointer ${
-                  analysisSpeed === 'fast'
-                    ? 'bg-surface-panel text-ink-primary shadow-xs'
-                    : 'text-ink-secondary hover:text-ink-primary'
-                }`}
-              >
-                Fast
-              </button>
-              <button
-                type="button"
-                onClick={() => setAnalysisSpeed('deep')}
-                disabled={analyzing}
-                className={`min-h-[38px] rounded-md px-3 py-1 font-medium cursor-pointer ${
-                  analysisSpeed === 'deep'
-                    ? 'bg-surface-panel text-ink-primary shadow-xs'
-                    : 'text-ink-secondary hover:text-ink-primary'
-                }`}
-              >
-                Deep
-              </button>
+            <div
+              className="inline-flex rounded-lg border border-border-subtle bg-surface-elevated p-0.5 text-xs"
+              title="Analysis search depth (minimum 12, up to 20 max)"
+            >
+              {(
+                [
+                  [12, 'd12', 'Standard minimum depth 12 (Fastest)'],
+                  [15, 'd15', 'Balanced depth 15'],
+                  [18, 'd18', 'Deep depth 18'],
+                  [20, 'd20', 'Maximum depth 20'],
+                ] as const
+              ).map(([d, label, hint]) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setAnalysisDepth(d)}
+                  disabled={analyzing}
+                  title={hint}
+                  className={`min-h-[38px] rounded-md px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50 ${
+                    analysisDepth === d
+                      ? 'bg-surface-panel text-ink-primary shadow-xs'
+                      : 'text-ink-secondary hover:text-ink-primary'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setEcoYield((v) => !v)}
+              disabled={analyzing}
+              title="Eco CPU mode: pauses briefly between moves so video & other apps stay smooth"
+              className={`inline-flex min-h-[38px] items-center rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                ecoYield
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-border-subtle bg-surface-elevated text-ink-secondary hover:text-ink-primary'
+              }`}
+            >
+              Eco
+            </button>
 
             <button
               type="button"
@@ -905,7 +1352,13 @@ export function ReviewPage() {
                           ?.writeText(shareUrl)
                           .catch(() => {});
                         setShareCopied(true);
-                        window.setTimeout(() => setShareCopied(false), 2200);
+                        if (shareTimerRef.current !== null) {
+                          window.clearTimeout(shareTimerRef.current);
+                        }
+                        shareTimerRef.current = window.setTimeout(() => {
+                          shareTimerRef.current = null;
+                          setShareCopied(false);
+                        }, 2200);
                       }
                     } catch {
                       // Ignore transient share errors
@@ -915,8 +1368,8 @@ export function ReviewPage() {
                   }}
                   title={
                     gameDetail.isShared
-                      ? 'Shared bot game (click to make private)'
-                      : 'Private bot game — click to share & copy link'
+                      ? 'Publicly showing your name — click to hide your username'
+                      : 'Name hidden ("Anonymous") in public lists until you share/make public'
                   }
                   className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 ${
                     gameDetail.isShared
@@ -932,12 +1385,12 @@ export function ReviewPage() {
                   ) : gameDetail.isShared ? (
                     <>
                       <Lock className="h-3.5 w-3.5" />
-                      <span>Shared (Make Private)</span>
+                      <span>Shared (Hide Name)</span>
                     </>
                   ) : (
                     <>
                       <Share2 className="h-3.5 w-3.5" />
-                      <span>Share Bot Game</span>
+                      <span>Share / Make Public</span>
                     </>
                   )}
                 </button>
@@ -957,6 +1410,7 @@ export function ReviewPage() {
                     white: whiteName,
                     black: blackName,
                     result: gameDetail?.result ?? parsed.headers.Result ?? '*',
+                    initialFen: parsed.initialFen,
                     movesSan: parsed.moves.map((m) => m.san),
                   })
                 }
@@ -980,7 +1434,13 @@ export function ReviewPage() {
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover cursor-pointer"
                 >
                   <Play className="h-3.5 w-3.5" />
-                  {analysis ? 'Re-analyze' : 'Analyze Game'}
+                  {analysis
+                    ? 'Re-analyze'
+                    : totalPlies === 0
+                      ? positionEval
+                        ? 'Re-evaluate Position'
+                        : 'Analyze Position'
+                      : 'Analyze Game'}
                 </button>
               ))}
           </div>
@@ -1059,13 +1519,13 @@ export function ReviewPage() {
         )}
 
         {!gameIdParam && (
-          <div className="flex flex-col gap-2 sm:flex-row">
+          <div className="flex min-w-0 flex-col gap-2 sm:flex-row">
             <textarea
               rows={2}
               value={pgnInput}
               onChange={(e) => setPgnInput(e.target.value)}
               placeholder="Paste PGN here (e.g. 1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ...)"
-              className="w-full rounded-lg border border-border-subtle bg-surface-bg px-3 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
+              className="min-w-0 w-full rounded-lg border border-border-subtle bg-surface-bg px-3 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
             />
             <button
               type="button"
@@ -1101,7 +1561,9 @@ export function ReviewPage() {
         {analyzing && progress && (
           <div className="space-y-1">
             <div className="flex justify-between text-[11px] text-ink-muted tabular-nums">
-              <span>Analyzing with Stockfish WASM (MultiPV 3)...</span>
+              <span>
+                Analyzing with Stockfish WASM at depth {analysisDepth} (MultiPV 3)...
+              </span>
               <span>
                 {progress.completedPlies} / {progress.totalPlies} plies (
                 {progress.percent}%)
@@ -1166,9 +1628,9 @@ export function ReviewPage() {
       )}
 
       {parsed && (
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,590px)_1fr] lg:items-start">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,590px)_1fr] lg:items-start">
           {/* Board + EvalBar + Player Bars */}
-          <div className="mx-auto w-full max-w-[590px] space-y-2.5">
+          <div className="mx-auto w-full min-w-0 max-w-[590px] space-y-2.5">
             {renderReviewPlayerBar(topColor)}
             <div className="flex items-stretch gap-1.5 sm:gap-2.5">
               <div className="w-6 sm:w-7 shrink-0">
@@ -1184,13 +1646,21 @@ export function ReviewPage() {
                   orientation={orientation}
                   turnColor={turnColor}
                   movableColor={movableColor}
+                  inCheck={displayInCheck}
                   lastMove={
                     latestExplore
                       ? [
                           latestExplore.uci.slice(0, 2) as Key,
                           latestExplore.uci.slice(2, 4) as Key,
                         ]
-                      : lastMove
+                      : followUpStep && followUpStep.uci.length >= 4
+                        ? [
+                            followUpStep.uci.slice(0, 2) as Key,
+                            followUpStep.uci.slice(2, 4) as Key,
+                          ]
+                        : followUpTree?.activeBranch === 'best'
+                          ? undefined
+                          : lastMove
                   }
                   autoShapes={autoShapes}
                   moveBadge={
@@ -1209,6 +1679,8 @@ export function ReviewPage() {
                         }
                       : retryPly === null &&
                           !latestExplore &&
+                          !followUpStep &&
+                          !(followUpTree?.activeBranch === 'best') &&
                           currentAnalyzed &&
                           currentAnalyzed.uci.length >= 4 &&
                           CLASS_BADGE[currentAnalyzed.classification].symbol
@@ -1280,6 +1752,9 @@ export function ReviewPage() {
                       M {formatPhaseScore(analysis.phaseAccuracy.white.middlegame)} •
                       E {formatPhaseScore(analysis.phaseAccuracy.white.endgame)}
                     </p>
+                    <p className="mt-0.5 text-[10px] font-medium text-ink-secondary">
+                      {(analysis.whiteAcpl ?? 0).toFixed(1)} ACPL
+                    </p>
                   </div>
 
                   <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3">
@@ -1321,6 +1796,9 @@ export function ReviewPage() {
                       M {formatPhaseScore(analysis.phaseAccuracy.black.middlegame)} •
                       E {formatPhaseScore(analysis.phaseAccuracy.black.endgame)}
                     </p>
+                    <p className="mt-0.5 text-[10px] font-medium text-ink-secondary">
+                      {(analysis.blackAcpl ?? 0).toFixed(1)} ACPL
+                    </p>
                   </div>
                 </div>
                 <div className="rounded-lg border border-border-subtle bg-surface-bg px-3 py-2.5 text-xs tabular-nums space-y-2">
@@ -1353,6 +1831,7 @@ export function ReviewPage() {
                       [
                         ['brilliant', 'Brilliant', '!!', 'bg-teal-500 text-white', 'text-teal-300'],
                         ['great', 'Great', '!', 'bg-sky-500 text-white', 'text-sky-300'],
+                        ['tricky', 'Tricky', '!?', 'bg-purple-500 text-white', 'text-purple-300'],
                         ['book', 'Book', '📖', 'bg-amber-600 text-white', 'text-amber-300'],
                         ['best', 'Best', '★', 'bg-emerald-500 text-white', 'text-emerald-400'],
                         ['excellent', 'Excellent', '✓✓', 'bg-emerald-600 text-white', 'text-emerald-300'],
@@ -1454,10 +1933,26 @@ export function ReviewPage() {
                   type="button"
                   onClick={() => {
                     setRetryPly(null);
-                    setCurrentPly(0);
+                    if (followUpTree && exploreMoves.length === 0) {
+                      setFollowUpTree(null);
+                    } else {
+                      setCurrentPly(0);
+                    }
                   }}
-                  disabled={currentPly === 0}
-                  aria-label="First move"
+                  disabled={
+                    !(followUpTree && exploreMoves.length === 0) &&
+                    currentPly === 0
+                  }
+                  aria-label={
+                    followUpTree && exploreMoves.length === 0
+                      ? 'Back to main line'
+                      : 'First move'
+                  }
+                  title={
+                    followUpTree && exploreMoves.length === 0
+                      ? 'Back to main line'
+                      : 'First move'
+                  }
                   className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
                 >
                   <ChevronFirst className="h-4 w-4" />
@@ -1466,9 +1961,24 @@ export function ReviewPage() {
                   type="button"
                   onClick={() => {
                     setRetryPly(null);
-                    setCurrentPly((p) => Math.max(0, p - 1));
+                    if (followUpTree && exploreMoves.length === 0) {
+                      if (followUpTree.cursor > 1) {
+                        setFollowUpTree((prev) =>
+                          prev
+                            ? { ...prev, cursor: Math.max(0, prev.cursor - 1) }
+                            : null
+                        );
+                      } else {
+                        setFollowUpTree(null);
+                      }
+                    } else {
+                      setCurrentPly((p) => Math.max(0, p - 1));
+                    }
                   }}
-                  disabled={currentPly === 0}
+                  disabled={
+                    !(followUpTree && exploreMoves.length === 0) &&
+                    currentPly === 0
+                  }
                   aria-label="Previous move"
                   className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
                 >
@@ -1478,9 +1988,27 @@ export function ReviewPage() {
                   type="button"
                   onClick={() => {
                     setRetryPly(null);
-                    setCurrentPly((p) => Math.min(totalPlies, p + 1));
+                    if (followUpTree && exploreMoves.length === 0) {
+                      setFollowUpTree((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              cursor: Math.min(
+                                followUpActiveSteps.length,
+                                prev.cursor + 1
+                              ),
+                            }
+                          : null
+                      );
+                    } else {
+                      setCurrentPly((p) => Math.min(totalPlies, p + 1));
+                    }
                   }}
-                  disabled={currentPly >= totalPlies}
+                  disabled={
+                    followUpTree && exploreMoves.length === 0
+                      ? followUpTree.cursor >= followUpActiveSteps.length
+                      : currentPly >= totalPlies
+                  }
                   aria-label="Next move"
                   className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
                 >
@@ -1490,9 +2018,21 @@ export function ReviewPage() {
                   type="button"
                   onClick={() => {
                     setRetryPly(null);
-                    setCurrentPly(totalPlies);
+                    if (followUpTree && exploreMoves.length === 0) {
+                      setFollowUpTree((prev) =>
+                        prev
+                          ? { ...prev, cursor: followUpActiveSteps.length }
+                          : null
+                      );
+                    } else {
+                      setCurrentPly(totalPlies);
+                    }
                   }}
-                  disabled={currentPly >= totalPlies}
+                  disabled={
+                    followUpTree && exploreMoves.length === 0
+                      ? followUpTree.cursor >= followUpActiveSteps.length
+                      : currentPly >= totalPlies
+                  }
                   aria-label="Last move"
                   className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
                 >
@@ -1522,16 +2062,20 @@ export function ReviewPage() {
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() =>
-                        setExploreMoves((prev) => prev.slice(0, -1))
-                      }
+                      onClick={() => {
+                        exploreAbortRef.current?.abort();
+                        setExploreMoves((prev) => prev.slice(0, -1));
+                      }}
                       className="rounded border border-border-subtle bg-surface-panel px-2 py-0.5 text-[11px] font-medium text-ink-primary hover:bg-surface-hover cursor-pointer"
                     >
                       Undo
                     </button>
                     <button
                       type="button"
-                      onClick={() => setExploreMoves([])}
+                      onClick={() => {
+                        exploreAbortRef.current?.abort();
+                        setExploreMoves([]);
+                      }}
                       className="rounded border border-border-subtle bg-surface-panel px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:text-ink-primary cursor-pointer"
                     >
                       Reset
@@ -1544,9 +2088,10 @@ export function ReviewPage() {
                     <button
                       key={`${i}-${step.uci}`}
                       type="button"
-                      onClick={() =>
-                        setExploreMoves((prev) => prev.slice(0, i + 1))
-                      }
+                      onClick={() => {
+                        exploreAbortRef.current?.abort();
+                        setExploreMoves((prev) => prev.slice(0, i + 1));
+                      }}
                       className={`rounded px-1.5 py-0.5 text-[11px] font-medium cursor-pointer ${
                         i === exploreMoves.length - 1
                           ? 'bg-accent text-white'
@@ -1656,9 +2201,145 @@ export function ReviewPage() {
               </div>
             )}
 
+            {/* Interactive Follow-Up Variation Tree Banner */}
+            {retryPly === null && !latestExplore && followUpTree && (
+              <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <GitBranch className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <span className="font-semibold text-ink-primary truncate">
+                      Follow-Up Tree — {Math.ceil(followUpTree.anchorPly / 2)}
+                      {followUpTree.anchorColor === 'w' ? '.' : '...'}
+                      {followUpTree.anchorSan}
+                    </span>
+                    <span
+                      className={`rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                        CLASS_BADGE[followUpTree.anchorClassification].className
+                      }`}
+                    >
+                      {CLASS_BADGE[followUpTree.anchorClassification].label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFollowUpTree(null)}
+                    className="rounded border border-border-subtle bg-surface-panel px-2.5 py-1 text-[11px] font-semibold text-ink-primary hover:bg-surface-hover cursor-pointer"
+                  >
+                    Back to Main Line
+                  </button>
+                </div>
+
+                {followUpTree.followupMoves.length > 0 &&
+                  followUpTree.bestMoves.length > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFollowUpTree((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  activeBranch: 'followup',
+                                  cursor: Math.min(1, prev.followupMoves.length),
+                                }
+                              : null
+                          )
+                        }
+                        className={`rounded px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                          followUpTree.activeBranch === 'followup'
+                            ? 'bg-accent text-white'
+                            : 'bg-surface-panel text-ink-secondary hover:text-ink-primary'
+                        }`}
+                      >
+                        {followUpTree.anchorClassification === 'brilliant' ||
+                        followUpTree.anchorClassification === 'great' ||
+                        followUpTree.anchorClassification === 'tricky' ||
+                        followUpTree.anchorClassification === 'best'
+                          ? 'Why? Follow-Up'
+                          : 'Punishment'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFollowUpTree((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  activeBranch: 'best',
+                                  cursor: Math.min(1, prev.bestMoves.length),
+                                }
+                              : null
+                          )
+                        }
+                        className={`rounded px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                          followUpTree.activeBranch === 'best'
+                            ? 'bg-accent text-white'
+                            : 'bg-surface-panel text-ink-secondary hover:text-ink-primary'
+                        }`}
+                      >
+                        If Best ({followUpTree.anchorBestMoveSan ?? 'Best'})
+                      </button>
+                    </div>
+                  )}
+
+                <div className="flex flex-wrap items-center gap-1 tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFollowUpTree((prev) =>
+                        prev ? { ...prev, cursor: 0 } : null
+                      )
+                    }
+                    className={`rounded px-1.5 py-0.5 text-[11px] font-medium cursor-pointer ${
+                      followUpTree.cursor === 0
+                        ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                        : 'bg-surface-panel text-ink-muted hover:text-ink-primary'
+                    }`}
+                  >
+                    Root
+                  </button>
+                  {followUpActiveSteps.map((step, i) => {
+                    const stepCursor = i + 1;
+                    const prefix =
+                      step.color === 'w'
+                        ? `${step.moveNumber}.`
+                        : i === 0
+                          ? `${step.moveNumber}...`
+                          : '';
+                    return (
+                      <button
+                        key={`${stepCursor}-${step.uci}`}
+                        type="button"
+                        onClick={() =>
+                          setFollowUpTree((prev) =>
+                            prev ? { ...prev, cursor: stepCursor } : null
+                          )
+                        }
+                        className={`rounded px-1.5 py-0.5 text-[11px] font-medium cursor-pointer ${
+                          followUpTree.cursor === stepCursor
+                            ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                            : 'bg-surface-panel text-ink-primary hover:bg-surface-hover'
+                        }`}
+                      >
+                        {prefix}
+                        {step.san}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-ink-muted">
+                  Click any move or press <strong className="text-ink-secondary">&lt; / &gt;</strong> arrow keys to step through this branch, then click <strong className="text-ink-secondary">Back to Main Line</strong> (or <strong className="text-ink-secondary">Esc</strong>).
+                </p>
+              </div>
+            )}
+
             {/* Current Move Classification + Top Engine Lines (stable min-height prevents layout jerk) */}
-            {retryPly === null && analyzedMoves.length > 0 && (
-              <div className="min-h-[168px] space-y-2.5">
+            {retryPly === null &&
+              (analyzedMoves.length > 0 ||
+                latestExplore !== null ||
+                positionEval !== null ||
+                positionEvaluating) && (
+              <div className="h-[216px] overflow-y-auto [overflow-anchor:none] space-y-2.5 pr-0.5">
                 {currentAnalyzed ? (
                   <div className="rounded-lg border border-border-subtle bg-surface-elevated p-3 text-xs space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1688,57 +2369,115 @@ export function ReviewPage() {
                         )}
                     </div>
 
-                    {isMistakeLike && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2">
-                        {currentAnalyzed.refutationSan &&
-                          currentAnalyzed.refutationSan.length > 0 && (
-                            <div className="text-[11px] text-red-400">
-                              <span className="font-semibold">Why? </span>
-                              <span className="tabular-nums">
-                                {currentAnalyzed.refutationSan.join(' ')}
-                              </span>
+                    {(() => {
+                      const isNotableGood =
+                        currentAnalyzed.classification === 'brilliant' ||
+                        currentAnalyzed.classification === 'great' ||
+                        currentAnalyzed.classification === 'tricky' ||
+                        currentAnalyzed.classification === 'best';
+                      const hasFollowUpMoves = Boolean(
+                        (isMistakeLike &&
+                          currentAnalyzed.refutationUci &&
+                          currentAnalyzed.refutationUci.length > 0) ||
+                          (currentAnalyzed.topLines &&
+                            currentAnalyzed.topLines[0]?.movesUci?.length),
+                      );
+                      const hasBestBranch = Boolean(
+                        currentAnalyzed.bestLineUci &&
+                          currentAnalyzed.bestLineUci.length > 0 &&
+                          currentAnalyzed.bestMoveUci !== currentAnalyzed.uci,
+                      );
+                      if (!isMistakeLike && !isNotableGood && !hasFollowUpMoves) {
+                        return null;
+                      }
+                      const previewSan =
+                        isMistakeLike && currentAnalyzed.refutationSan?.length
+                          ? currentAnalyzed.refutationSan[0]
+                          : currentAnalyzed.topLines?.[0]?.movesSan?.[0];
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {hasFollowUpMoves && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openFollowUpTree(currentAnalyzed, 'followup')
+                                }
+                                className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+                              >
+                                <GitBranch className="h-3 w-3" />
+                                <span>
+                                  Why? Follow-Up
+                                  {previewSan ? ` (${previewSan}...)` : ''}
+                                </span>
+                              </button>
+                            )}
+                            {hasBestBranch && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openFollowUpTree(currentAnalyzed, 'best')
+                                }
+                                className="inline-flex items-center gap-1 rounded border border-border-subtle bg-surface-bg px-2 py-1 text-[11px] font-medium text-ink-secondary hover:border-accent/40 hover:text-ink-primary cursor-pointer"
+                              >
+                                Show Best ({currentAnalyzed.bestMoveSan})
+                              </button>
+                            )}
+                          </div>
+                          {isMistakeLike && (
+                            <div className="flex items-center gap-1.5 ml-auto">
+                              {currentAnalyzed.threatUci && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowThreatArrow((v) => !v)}
+                                  className={`rounded border px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                                    showThreatArrow
+                                      ? 'border-red-500/40 bg-red-500/15 text-red-400'
+                                      : 'border-border-subtle text-ink-muted'
+                                  }`}
+                                >
+                                  Threat Arrow
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRetryPly(currentAnalyzed.ply);
+                                  setRetryResult(null);
+                                }}
+                                className="inline-flex items-center gap-1 rounded bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover cursor-pointer"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Retry Mistake
+                              </button>
                             </div>
                           )}
-                        <div className="flex items-center gap-1.5 ml-auto">
-                          {currentAnalyzed.threatUci && (
-                            <button
-                              type="button"
-                              onClick={() => setShowThreatArrow((v) => !v)}
-                              className={`rounded border px-2 py-1 text-[11px] font-medium cursor-pointer ${
-                                showThreatArrow
-                                  ? 'border-red-500/40 bg-red-500/15 text-red-400'
-                                  : 'border-border-subtle text-ink-muted'
-                              }`}
-                            >
-                              Threat Arrow
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRetryPly(currentAnalyzed.ply);
-                              setRetryResult(null);
-                            }}
-                            className="inline-flex items-center gap-1 rounded bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover cursor-pointer"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Retry Mistake
-                          </button>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
-                ) : (
+                ) : analyzedMoves.length > 0 ? (
                   <div className="rounded-lg border border-border-subtle bg-surface-elevated/50 p-3 text-xs text-ink-muted">
                     Starting position — step forward to inspect move analysis.
                   </div>
-                )}
+                ) : !latestExplore ? (
+                  <div className="rounded-lg border border-border-subtle bg-surface-elevated/50 p-3 text-xs text-ink-muted">
+                    {positionEvaluating ? (
+                      <span className="flex items-center gap-2">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                        Evaluating position with Stockfish...
+                      </span>
+                    ) : (
+                      'Position loaded — play moves on the board to explore lines.'
+                    )}
+                  </div>
+                ) : null}
 
-                {/* MultiPV 3 Top Lines (Variation or Main Game) */}
+                {/* MultiPV 3 Top Lines (Variation, Main Game, or Position) */}
                 {(() => {
                   const linesToShow = latestExplore?.result?.afterTopLines?.length
                     ? latestExplore.result.afterTopLines
-                    : currentAnalyzed?.topLines;
+                    : (currentAnalyzed?.topLines ?? positionEval?.topLines);
                   if (!linesToShow || linesToShow.length === 0) return null;
                   return (
                     <div className="rounded-lg border border-border-subtle bg-surface-bg p-2.5 text-[11px] space-y-1">
@@ -1748,12 +2487,12 @@ export function ReviewPage() {
                       {linesToShow.map((line, idx) => (
                         <div
                           key={idx}
-                          className="flex items-baseline gap-2 truncate tabular-nums"
+                          className="flex min-w-0 items-baseline gap-2 tabular-nums"
                         >
                           <span className="w-12 shrink-0 font-bold text-accent">
                             {formatLineEval(line.evalCp, line.evalMate)}
                           </span>
-                          <span className="truncate text-ink-secondary">
+                          <span className="min-w-0 flex-1 truncate text-ink-secondary">
                             {line.movesSan.slice(0, 6).join(' ')}
                           </span>
                         </div>
@@ -1765,80 +2504,135 @@ export function ReviewPage() {
             )}
 
             {/* Move Table */}
-            <div className="h-52 sm:h-60 overflow-y-auto rounded-lg border border-border-subtle bg-surface-bg p-2 text-xs tabular-nums">
-              <div className="space-y-0.5">
-                {movePairs.map((pair) => {
-                  const wAnalyzed = pair.white
-                    ? analyzedByPly.get(pair.white.ply)
-                    : undefined;
-                  const bAnalyzed = pair.black
-                    ? analyzedByPly.get(pair.black.ply)
-                    : undefined;
+            {movePairs.length > 0 && (
+              <div className="h-52 sm:h-60 overflow-y-auto [overflow-anchor:none] rounded-lg border border-border-subtle bg-surface-bg p-2 text-xs tabular-nums">
+                <div className="space-y-0.5">
+                  {movePairs.map((pair) => {
+                    const wAnalyzed = pair.white
+                      ? analyzedByPly.get(pair.white.ply)
+                      : undefined;
+                    const bAnalyzed = pair.black
+                      ? analyzedByPly.get(pair.black.ply)
+                      : undefined;
 
-                  return (
-                    <div
-                      key={pair.moveNumber}
-                      className="grid grid-cols-[36px_1fr_1fr] items-center gap-1"
-                    >
-                      <span className="px-2 py-1 text-ink-muted">
-                        {pair.moveNumber}.
-                      </span>
-                      {pair.white ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRetryPly(null);
-                            setRetryResult(null);
-                            setCurrentPly(pair.white!.ply);
-                          }}
-                          className={`flex items-center justify-between rounded px-2 py-1 text-left cursor-pointer ${
-                            currentPly === pair.white.ply
-                              ? 'bg-accent text-white font-semibold'
-                              : 'text-ink-primary hover:bg-surface-elevated'
-                          }`}
-                        >
-                          <span>{pair.white.san}</span>
-                          {wAnalyzed &&
-                            wAnalyzed.classification !== 'good' &&
-                            wAnalyzed.classification !== 'excellent' && (
-                              <span className="text-[10px] opacity-80">
-                                {CLASS_BADGE[wAnalyzed.classification].label}
-                              </span>
-                            )}
-                        </button>
-                      ) : (
-                        <span />
-                      )}
-                      {pair.black ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRetryPly(null);
-                            setRetryResult(null);
-                            setCurrentPly(pair.black!.ply);
-                          }}
-                          className={`flex items-center justify-between rounded px-2 py-1 text-left cursor-pointer ${
-                            currentPly === pair.black.ply
-                              ? 'bg-accent text-white font-semibold'
-                              : 'text-ink-primary hover:bg-surface-elevated'
-                          }`}
-                        >
-                          <span>{pair.black.san}</span>
-                          {bAnalyzed &&
-                            bAnalyzed.classification !== 'good' &&
-                            bAnalyzed.classification !== 'excellent' && (
-                              <span className="text-[10px] opacity-80">
-                                {CLASS_BADGE[bAnalyzed.classification].label}
-                              </span>
-                            )}
-                        </button>
-                      ) : (
-                        <span />
-                      )}
-                    </div>
-                  );
-                })}
+                    return (
+                      <div
+                        key={pair.moveNumber}
+                        className="grid grid-cols-[36px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-1"
+                      >
+                        <span className="px-2 py-1 text-ink-muted">
+                          {pair.moveNumber}.
+                        </span>
+                        {pair.white ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRetryPly(null);
+                              setRetryResult(null);
+                              setCurrentPly(pair.white!.ply);
+                            }}
+                            className={`flex min-w-0 items-center justify-between gap-1 rounded px-2 py-1 text-left cursor-pointer ${
+                              currentPly === pair.white.ply
+                                ? 'bg-accent text-white font-semibold'
+                                : 'text-ink-primary hover:bg-surface-elevated'
+                            }`}
+                          >
+                            <span className="shrink-0">{pair.white.san}</span>
+                            {wAnalyzed &&
+                              wAnalyzed.classification !== 'good' &&
+                              wAnalyzed.classification !== 'excellent' && (
+                                <span className="truncate text-[10px] opacity-80">
+                                  {CLASS_BADGE[wAnalyzed.classification].label}
+                                </span>
+                              )}
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        {pair.black ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRetryPly(null);
+                              setRetryResult(null);
+                              setCurrentPly(pair.black!.ply);
+                            }}
+                            className={`flex min-w-0 items-center justify-between gap-1 rounded px-2 py-1 text-left cursor-pointer ${
+                              currentPly === pair.black.ply
+                                ? 'bg-accent text-white font-semibold'
+                                : 'text-ink-primary hover:bg-surface-elevated'
+                            }`}
+                          >
+                            <span className="shrink-0">{pair.black.san}</span>
+                            {bAnalyzed &&
+                              bAnalyzed.classification !== 'good' &&
+                              bAnalyzed.classification !== 'excellent' && (
+                                <span className="truncate text-[10px] opacity-80">
+                                  {CLASS_BADGE[bAnalyzed.classification].label}
+                                </span>
+                              )}
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
+            )}
+
+            {/* Find Games with This Position */}
+            <div className="space-y-2 border-t border-border-subtle pt-3">
+              <button
+                type="button"
+                disabled={fenSearchLoading}
+                onClick={() => void handleFindGamesByFen()}
+                className="inline-flex w-full min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover cursor-pointer disabled:opacity-50"
+              >
+                {fenSearchLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                ) : (
+                  <Search className="h-3.5 w-3.5 text-accent" />
+                )}
+                <span>Find Games with This Position</span>
+              </button>
+
+              {fenSearchError && (
+                <p className="text-xs text-red-400">{fenSearchError}</p>
+              )}
+
+              {fenSearchResults !== null &&
+                (fenSearchResults.length === 0 ? (
+                  <p className="rounded-lg border border-border-subtle bg-surface-bg px-3 py-2.5 text-center text-xs text-ink-muted">
+                    No matching Chess Park games found for this position.
+                  </p>
+                ) : (
+                  <div className="max-h-48 divide-y divide-border-subtle overflow-y-auto rounded-lg border border-border-subtle bg-surface-bg">
+                    {fenSearchResults.map((g) => (
+                      <Link
+                        key={g.gameId}
+                        to={`/review?gameId=${encodeURIComponent(g.gameId)}`}
+                        className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-surface-elevated"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-ink-primary">
+                            {g.white.username} vs {g.black.username}
+                          </p>
+                          <p className="text-[10px] text-ink-muted">
+                            {g.timeControl} •{' '}
+                            {g.termination
+                              ? g.termination.replace(/_/g, ' ')
+                              : g.category}
+                          </p>
+                        </div>
+                        <span className="shrink-0 rounded bg-surface-panel px-2 py-0.5 font-bold text-accent tabular-nums">
+                          {g.result}
+                        </span>
+                      </Link>
+                    ))}
+                  </div>
+                ))}
             </div>
           </div>
         </div>

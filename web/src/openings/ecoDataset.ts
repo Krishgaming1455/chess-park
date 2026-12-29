@@ -213,67 +213,72 @@ const STARTER_SPECS: StarterSpec[] = [
     label: 'Italian Game',
     recommendedSide: 'w',
     eco: 'C50',
-    name: 'Italian Game',
+    name: 'Italian Game: Giuoco Pianissimo',
+    pgn: '1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. Nc3 Nf6 5. O-O O-O 6. d3',
   },
   {
     key: 'ruy-lopez',
     label: 'Ruy Lopez',
     recommendedSide: 'w',
-    eco: 'C60',
-    name: 'Ruy Lopez',
+    eco: 'C80',
+    name: 'Ruy Lopez: Open',
+    pgn: '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Nxe4 6. d4 b5 7. Bb3',
   },
   {
     key: 'sicilian',
-    label: 'Sicilian Defense',
+    label: 'Sicilian Dragon',
     recommendedSide: 'b',
-    eco: 'B20',
-    name: 'Sicilian Defense',
-    pgn: '1. e4 c5',
+    eco: 'B70',
+    name: 'Sicilian Defense: Dragon Variation, Classical Variation',
+    pgn: '1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 g6 6. Be2',
   },
   {
     key: 'najdorf',
     label: 'Sicilian Najdorf',
     recommendedSide: 'b',
     eco: 'B90',
-    name: 'Sicilian Defense: Najdorf Variation',
+    name: 'Sicilian Defense: Najdorf Variation, English Attack',
+    pgn: '1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 6. Be3',
   },
   {
     key: 'queens-gambit',
     label: "Queen's Gambit",
     recommendedSide: 'w',
-    eco: 'D06',
-    name: "Queen's Gambit",
+    eco: 'D30',
+    name: "Queen's Gambit Declined: Semmering Variation",
+    pgn: '1. d4 d5 2. c4 c6 3. Nf3 Nf6 4. e3 e6 5. Nbd2 Nbd7 6. Bd3 c5',
   },
   {
     key: 'london',
     label: 'London System',
     recommendedSide: 'w',
-    eco: 'A48',
-    name: 'London System',
-    pgn: '1. d4 Nf6 2. Nf3 g6 3. Bf4',
+    eco: 'D02',
+    name: "Queen's Pawn Game: London System",
+    pgn: '1. d4 d5 2. Nf3 Nf6 3. Bf4 c5 4. e3 Nc6 5. Nbd2 e6 6. c3',
   },
   {
     key: 'kings-indian',
     label: "King's Indian Defense",
     recommendedSide: 'b',
-    eco: 'E61',
-    name: "King's Indian Defense",
+    eco: 'E91',
+    name: "King's Indian Defense: Orthodox Variation",
+    pgn: '1. d4 Nf6 2. c4 g6 3. Nc3 Bg7 4. e4 d6 5. Nf3 O-O 6. Be2',
   },
   {
     key: 'french',
     label: 'French Defense',
     recommendedSide: 'b',
-    eco: 'C00',
-    name: 'French Defense',
-    pgn: '1. e4 e6',
+    eco: 'C02',
+    name: 'French Defense: Advance Variation, Main Line',
+    pgn: '1. e4 e6 2. d4 d5 3. e5 c5 4. c3 Nc6 5. Nf3 Qb6 6. a3',
   },
   {
     key: 'caro-kann',
     label: 'Caro-Kann Defense',
     recommendedSide: 'b',
-    eco: 'B10',
-    name: 'Caro-Kann Defense',
-    pgn: '1. e4 c6',
+    eco: 'B12',
+    name: 'Caro-Kann Defense: Advance Variation, Van der Wiel Attack',
+    pgn: '1. e4 c6 2. d4 d5 3. e5 Bf5 4. Nc3 e6 5. g4 Bg6 6. Nge2 c5 7. h4',
   },
 ];
 
@@ -438,6 +443,59 @@ export function getBookContinuations(
 
   continuations.sort((a, b) => b.openings.length - a.openings.length);
   return continuations;
+}
+
+/**
+ * Return deeper ECO lines branching from or sharing a prefix with an opening.
+ * Prefers strict extensions (> moves.length) first, falling back to deeper
+ * sibling variations sharing the opening's early trunk (e.g. first 4-6 plies).
+ */
+export function getDeepOpeningVariations(
+  dataset: EcoDataset,
+  opening: EcoOpening,
+  limit = 12,
+): { extensions: EcoOpening[]; related: EcoOpening[] } {
+  const trie = getTrie(dataset);
+
+  // Strict extensions beyond the end of `opening.moves`
+  let node: TrieNode | undefined = trie;
+  for (const san of opening.moves) {
+    node = node.children.get(san);
+    if (!node) break;
+  }
+  const extensions: EcoOpening[] = [];
+  if (node) {
+    for (const cand of node.subtreeOpenings) {
+      if (cand.id !== opening.id && cand.plyCount > opening.plyCount) {
+        extensions.push(cand);
+      }
+    }
+  }
+  extensions.sort((a, b) => b.plyCount - a.plyCount);
+
+  // Deep sibling lines sharing the same early trunk (first 4..6 moves)
+  const trunkDepth = Math.min(opening.moves.length, opening.moves.length >= 6 ? 6 : 4);
+  let trunkNode: TrieNode | undefined = trie;
+  for (let i = 0; i < trunkDepth; i++) {
+    trunkNode = trunkNode.children.get(opening.moves[i]);
+    if (!trunkNode) break;
+  }
+  const seenIds = new Set<string>([opening.id, ...extensions.map((e) => e.id)]);
+  const related: EcoOpening[] = [];
+  if (trunkNode) {
+    for (const cand of trunkNode.subtreeOpenings) {
+      if (!seenIds.has(cand.id) && cand.plyCount >= Math.max(8, opening.plyCount - 2)) {
+        seenIds.add(cand.id);
+        related.push(cand);
+      }
+    }
+  }
+  related.sort((a, b) => b.plyCount - a.plyCount);
+
+  return {
+    extensions: extensions.slice(0, limit),
+    related: related.slice(0, limit),
+  };
 }
 
 /**

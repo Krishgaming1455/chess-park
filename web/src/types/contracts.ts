@@ -67,6 +67,7 @@ export interface LiveGameState {
   white: PlayerSummary;
   black: PlayerSummary;
   yourColor: 'white' | 'black' | 'spectator';
+  initialFen?: string;
   fen: string;
   turn: 'w' | 'b';
   inCheck: boolean;
@@ -93,6 +94,10 @@ export interface ChallengeSummary {
   status: 'open' | 'accepted' | 'cancelled' | 'expired';
   gameId?: string | null;
   targetUsername?: string | null;
+  initialFen?: string | null;
+  whiteTimeMs?: number | null;
+  blackTimeMs?: number | null;
+  oddsLabel?: string | null;
   createdAt: string;
   expiresAt: string;
 }
@@ -329,6 +334,10 @@ export interface CreateChallengeRequest {
   colorPref: ColorPref;
   isPublic: boolean;
   targetUsername?: string;
+  initialFen?: string;
+  whiteTimeMs?: number;
+  blackTimeMs?: number;
+  oddsLabel?: string;
 }
 
 export interface SaveBotGameRequest {
@@ -337,6 +346,7 @@ export interface SaveBotGameRequest {
   timeControl: TimeControl;
   result: GameResult;
   termination: TerminationReason;
+  initialFen?: string;
   moves: string[];
 }
 
@@ -415,4 +425,17 @@ export interface FeedbackItem {
   resolutionNote: string | null;
   createdAt: string;
   resolvedAt: string | null;
+}
+
+export interface CreatedHandoff {
+  token: string;
+  code: string;
+  redirectPath: string;
+  expiresAt: string;
+  ttlSeconds: number;
+}
+
+export interface RedeemHandoffResponse {
+  user: UserProfile;
+  redirectPath: string;
 }

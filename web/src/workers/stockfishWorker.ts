@@ -43,6 +43,10 @@ function parseInfoLine(line: string): StockfishPvLine | null {
   if (!line.startsWith('info ') || !line.includes(' pv ')) {
     return null;
   }
+  // Ignore Stockfish fail-high/fail-low aspiration bounds so scores match exact PV bounds
+  if (line.includes(' lowerbound ') || line.includes(' upperbound ')) {
+    return null;
+  }
 
   const tokens = line.split(/\s+/);
   let multipv = 1;
@@ -275,6 +279,9 @@ export class StockfishWorker {
     await this.init();
     await this.enqueue(async () => {
       if (this.terminated) return;
+      this.post('setoption name Threads value 1');
+      this.post('setoption name Hash value 16');
+      this.post('setoption name Clear Hash');
       this.post('ucinewgame');
       await this.waitForLine('readyok', () => this.post('isready'), 10000);
     });
@@ -314,11 +321,20 @@ export class StockfishWorker {
         goParts.push('depth', '10');
       }
 
-      const pvMap = new Map<number, StockfishPvLine>();
+      const pvByDepth = new Map<number, Map<number, StockfishPvLine>>();
+      const latestPvMap = new Map<number, StockfishPvLine>();
       const onInfo = (line: string) => {
         const parsed = parseInfoLine(line);
         if (parsed) {
-          pvMap.set(parsed.multipv, parsed);
+          latestPvMap.set(parsed.multipv, parsed);
+          if (parsed.depth > 0) {
+            let depthMap = pvByDepth.get(parsed.depth);
+            if (!depthMap) {
+              depthMap = new Map<number, StockfishPvLine>();
+              pvByDepth.set(parsed.depth, depthMap);
+            }
+            depthMap.set(parsed.multipv, parsed);
+          }
         }
       };
 
@@ -332,7 +348,7 @@ export class StockfishWorker {
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
       try {
-        const timeoutMs = Math.max(10000, (options.movetimeMs ?? 5000) + 10000);
+        const timeoutMs = Math.max(20000, (options.movetimeMs ?? 10000) + 10000);
         const bestMoveLine = await this.waitForLine(
           'bestmove',
           () => this.post(goParts.join(' ')),
@@ -344,7 +360,18 @@ export class StockfishWorker {
         const bestMove = match?.[1] ?? '(none)';
         const ponder = match?.[2] ?? null;
 
-        const lines = Array.from(pvMap.values()).sort((a, b) => a.multipv - b.multipv);
+        // Pick the deepest iteration that has a complete MultiPV set so topGap compares equal depths
+        let chosenMap = latestPvMap;
+        const depthsDesc = Array.from(pvByDepth.keys()).sort((a, b) => b - a);
+        for (const d of depthsDesc) {
+          const dm = pvByDepth.get(d);
+          if (dm && dm.size >= Math.min(multiPv, latestPvMap.size || 1)) {
+            chosenMap = dm;
+            break;
+          }
+        }
+
+        const lines = Array.from(chosenMap.values()).sort((a, b) => a.multipv - b.multipv);
         return { bestMove, ponder, lines };
       } finally {
         this.listeners.delete(onInfo);

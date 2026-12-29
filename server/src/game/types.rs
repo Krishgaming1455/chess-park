@@ -53,6 +53,17 @@ impl PlayerSummary {
             bot_level: Some(level),
         }
     }
+
+    pub fn anonymous() -> Self {
+        Self {
+            id: None,
+            username: "Anonymous".to_string(),
+            rating: None,
+            is_claimed: false,
+            is_bot: None,
+            bot_level: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +95,7 @@ pub struct LiveGameState {
     pub white: PlayerSummary,
     pub black: PlayerSummary,
     pub your_color: String,
+    pub initial_fen: String,
     pub fen: String,
     pub turn: String,
     pub in_check: bool,
@@ -133,6 +145,14 @@ pub struct ChallengeSummary {
     pub game_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_fen: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub white_time_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub black_time_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub odds_label: Option<String>,
     pub created_at: String,
     pub expires_at: String,
 }
@@ -224,6 +244,49 @@ pub struct GameDetail {
     pub ended_at: Option<String>,
 }
 
+impl CompletedGameSummary {
+    /// Hide the human player's identity in an unshared bot game so non-participants
+    /// cannot tell which user played it until the game is shared/made public.
+    pub fn anonymize_bot_player(&mut self) {
+        if self.opponent_type != "bot" || self.is_shared {
+            return;
+        }
+        if !self.white.is_bot.unwrap_or(false) {
+            self.white = PlayerSummary::anonymous();
+        }
+        if !self.black.is_bot.unwrap_or(false) {
+            self.black = PlayerSummary::anonymous();
+        }
+    }
+}
+
+impl GameDetail {
+    /// Hide the human player's identity, ratings, and PGN player headers in an
+    /// unshared bot game when viewed by non-participants.
+    pub fn anonymize_bot_player(&mut self) {
+        if self.opponent_type != "bot" || self.is_shared {
+            return;
+        }
+        let anon_white = !self.white.is_bot.unwrap_or(false);
+        let anon_black = !self.black.is_bot.unwrap_or(false);
+        if anon_white {
+            self.white = PlayerSummary::anonymous();
+            self.white_rating_before = None;
+            self.white_rating_after = None;
+        }
+        if anon_black {
+            self.black = PlayerSummary::anonymous();
+            self.black_rating_before = None;
+            self.black_rating_after = None;
+        }
+        self.pgn = crate::game::chess_logic::anonymize_pgn_headers(
+            &self.pgn,
+            anon_white,
+            anon_black,
+        );
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareGameRequest {
@@ -284,6 +347,14 @@ pub struct CreateChallengeRequest {
     pub is_public: bool,
     #[serde(default)]
     pub target_username: Option<String>,
+    #[serde(default)]
+    pub initial_fen: Option<String>,
+    #[serde(default)]
+    pub white_time_ms: Option<i64>,
+    #[serde(default)]
+    pub black_time_ms: Option<i64>,
+    #[serde(default)]
+    pub odds_label: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -309,6 +380,8 @@ pub struct SaveBotGameRequest {
     pub result: String,
     pub termination: String,
     pub moves: Vec<String>,
+    #[serde(default)]
+    pub initial_fen: Option<String>,
     #[serde(default)]
     pub opening_eco: Option<String>,
     #[serde(default)]

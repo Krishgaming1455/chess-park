@@ -2,7 +2,7 @@ use crate::{
     clock::{ClockMoveOutcome, GameClock, TimeControlSpec},
     config::Config,
     game::{
-        chess_logic::{build_pgn, GamePosition, INITIAL_FEN},
+        chess_logic::{build_pgn_with_fen, GamePosition, INITIAL_FEN},
         types::{
             ActiveGameSummary, ChallengeSummary, ChatMessage, CompletedGameSummary,
             CreateChallengeRequest, GameDetail, LiveGameState, LobbySnapshot, MoveRecord,
@@ -49,6 +49,8 @@ pub struct GameRow {
     pub moves_json: String,
     pub white_ms: i64,
     pub black_ms: i64,
+    pub initial_white_ms: Option<i64>,
+    pub initial_black_ms: Option<i64>,
     pub last_move_at: Option<String>,
     pub opening_eco: Option<String>,
     pub opening_name: Option<String>,
@@ -73,6 +75,10 @@ pub struct ChallengeRow {
     pub status: String,
     pub game_id: Option<String>,
     pub target_user_id: Option<String>,
+    pub initial_fen: Option<String>,
+    pub white_time_ms: Option<i64>,
+    pub black_time_ms: Option<i64>,
+    pub odds_label: Option<String>,
     pub created_at: String,
     pub expires_at: String,
 }
@@ -95,8 +101,12 @@ pub struct LiveGame {
     pub black_rating_before: Option<i64>,
     pub white_rating_after: Option<i64>,
     pub black_rating_after: Option<i64>,
+    pub initial_fen: String,
     pub position: GamePosition,
     pub clock: GameClock,
+    pub initial_white_ms: i64,
+    pub initial_black_ms: i64,
+    pub is_shared: bool,
     pub moves: Vec<MoveRecord>,
     pub pgn: String,
     pub started_at: String,
@@ -140,6 +150,7 @@ impl LiveGame {
             white: self.white.clone(),
             black: self.black.clone(),
             your_color,
+            initial_fen: self.initial_fen.clone(),
             fen: self.position.fen(),
             turn: self.position.turn_str(),
             in_check: self.position.in_check(),
@@ -162,6 +173,14 @@ impl LiveGame {
         }
         for tx in self.spectator_conns.values() {
             let _ = tx.try_send(msg.clone());
+        }
+    }
+
+    pub fn broadcast_to_color(&self, target_color: &str, msg: &ServerWsMessage) {
+        for (color, tx) in self.player_senders.values() {
+            if color == target_color {
+                let _ = tx.try_send(msg.clone());
+            }
         }
     }
 
@@ -227,7 +246,7 @@ impl RealtimeState {
             };
             let moves: Vec<MoveRecord> =
                 serde_json::from_str(&row.moves_json).unwrap_or_default();
-            let position = match GamePosition::from_moves(&moves) {
+            let position = match GamePosition::from_fen_and_moves(&row.initial_fen, &moves) {
                 Ok(p) => p,
                 Err(err) => {
                     tracing::warn!(game_id = %row.id, error = %err, "failed to replay moves during recovery");
@@ -242,6 +261,18 @@ impl RealtimeState {
             let black = match &row.black_id {
                 Some(bid) => load_player_summary(&self.pool, bid, &row.category).await?,
                 None => PlayerSummary::bot(row.bot_level.unwrap_or(1)),
+            };
+
+            let default_ms = if spec.is_unlimited { 0 } else { spec.base_ms };
+            let initial_white_ms = if spec.is_unlimited {
+                0
+            } else {
+                row.initial_white_ms.unwrap_or(default_ms).max(0)
+            };
+            let initial_black_ms = if spec.is_unlimited {
+                0
+            } else {
+                row.initial_black_ms.unwrap_or(default_ms).max(0)
             };
 
             let clock = GameClock::restore(
@@ -273,8 +304,12 @@ impl RealtimeState {
                 black_rating_before: row.black_rating_before,
                 white_rating_after: row.white_rating_after,
                 black_rating_after: row.black_rating_after,
+                initial_fen: row.initial_fen,
                 position,
                 clock,
+                initial_white_ms,
+                initial_black_ms,
+                is_shared: row.is_shared != 0,
                 moves,
                 pgn: row.pgn,
                 started_at: row.started_at,
@@ -287,7 +322,9 @@ impl RealtimeState {
                 black_conns: HashSet::new(),
                 spectator_conns: HashMap::new(),
                 player_senders: HashMap::new(),
-                dual_disconnect_deadline: None,
+                dual_disconnect_deadline: Some(
+                    boot_now + Duration::from_secs(DISCONNECT_GRACE_SECS),
+                ),
                 ended_instant: None,
                 chat,
             };
@@ -638,7 +675,7 @@ impl RealtimeState {
         let mut active_games = Vec::new();
         for arc in game_arcs {
             let g = arc.lock().await;
-            if g.status == "active" {
+            if g.status == "active" && g.opponent_type != "bot" {
                 active_games.push(ActiveGameSummary {
                     game_id: g.game_id.clone(),
                     time_control: g.time_control.clone(),
@@ -656,7 +693,6 @@ impl RealtimeState {
         let recent_rows: Vec<GameRow> = sqlx::query_as(
             "SELECT * FROM games
              WHERE status IN ('completed', 'aborted')
-               AND (opponent_type != 'bot' OR is_shared = 1)
              ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 20",
         )
         .fetch_all(&self.pool)
@@ -664,7 +700,11 @@ impl RealtimeState {
 
         let mut recent_games = Vec::with_capacity(recent_rows.len());
         for row in recent_rows {
-            recent_games.push(self.completed_summary_from_row(row).await?);
+            let mut summary = self.completed_summary_from_row(row).await?;
+            if summary.opponent_type == "bot" && !summary.is_shared {
+                summary.anonymize_bot_player();
+            }
+            recent_games.push(summary);
         }
 
         Ok(LobbySnapshot {
@@ -673,6 +713,32 @@ impl RealtimeState {
             active_games,
             recent_games,
         })
+    }
+
+    pub async fn my_active_games(&self, user_id: &str) -> Vec<ActiveGameSummary> {
+        let games = self.games.read().await;
+        let mut active = Vec::new();
+        for arc in games.values() {
+            let g = arc.lock().await;
+            if g.status == "active"
+                && g.opponent_type != "bot"
+                && (g.white_id.as_deref() == Some(user_id) || g.black_id.as_deref() == Some(user_id))
+            {
+                active.push(ActiveGameSummary {
+                    game_id: g.game_id.clone(),
+                    time_control: g.time_control.clone(),
+                    category: g.category.clone(),
+                    rated: g.rated,
+                    white: g.white.clone(),
+                    black: g.black.clone(),
+                    move_count: g.moves.len(),
+                    spectator_count: g.spectator_conns.len(),
+                    started_at: g.started_at.clone(),
+                });
+            }
+        }
+        active.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        active
     }
 
     pub async fn challenge_summary_from_row(
@@ -699,6 +765,10 @@ impl RealtimeState {
             status: row.status,
             game_id: row.game_id,
             target_username,
+            initial_fen: row.initial_fen,
+            white_time_ms: row.white_time_ms,
+            black_time_ms: row.black_time_ms,
+            odds_label: row.odds_label,
             created_at: row.created_at,
             expires_at: row.expires_at,
         })
@@ -794,20 +864,68 @@ impl RealtimeState {
             None
         };
 
+        let custom_fen = match req
+            .initial_fen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != INITIAL_FEN)
+        {
+            Some(fen) => {
+                let gp = GamePosition::from_fen(fen)
+                    .map_err(|msg| AppError::bad_request("INVALID_FEN", msg))?;
+                let canonical = gp.fen();
+                if canonical == INITIAL_FEN {
+                    None
+                } else {
+                    Some(canonical)
+                }
+            }
+            None => None,
+        };
+
+        let validate_ms = |val: Option<i64>| -> Result<Option<i64>, AppError> {
+            match val {
+                None => Ok(None),
+                Some(ms) if (15_000..=3_600_000).contains(&ms) => Ok(Some(ms)),
+                _ => Err(AppError::bad_request(
+                    "INVALID_TIME_ODDS",
+                    "Custom time must be between 15 seconds and 60 minutes",
+                )),
+            }
+        };
+        let white_time_ms = if spec.is_unlimited {
+            None
+        } else {
+            validate_ms(req.white_time_ms)?
+        };
+        let black_time_ms = if spec.is_unlimited {
+            None
+        } else {
+            validate_ms(req.black_time_ms)?
+        };
+        let odds_label = req
+            .odds_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>());
+        let has_odds =
+            custom_fen.is_some() || white_time_ms.is_some() || black_time_ms.is_some();
+
         let is_public = if target_user.is_some() {
             false
         } else {
             req.is_public
         };
-        let rated = req.rated && !spec.is_unlimited;
+        let rated = req.rated && !spec.is_unlimited && !has_odds;
         let id = Uuid::new_v4().to_string();
         let expires_at = (now + ChronoDuration::hours(24)).to_rfc3339();
         let target_user_id = target_user.as_ref().map(|u| u.id.clone());
         let target_username = target_user.as_ref().map(|u| u.username.clone());
 
         sqlx::query(
-            "INSERT INTO challenges (id, creator_id, time_control, category, rated, color_pref, is_public, status, game_id, target_user_id, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?)",
+            "INSERT INTO challenges (id, creator_id, time_control, category, rated, color_pref, is_public, status, game_id, target_user_id, initial_fen, white_time_ms, black_time_ms, odds_label, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&creator.id)
@@ -817,6 +935,10 @@ impl RealtimeState {
         .bind(&req.color_pref)
         .bind(if is_public { 1_i64 } else { 0_i64 })
         .bind(&target_user_id)
+        .bind(&custom_fen)
+        .bind(white_time_ms)
+        .bind(black_time_ms)
+        .bind(&odds_label)
         .bind(&now_str)
         .bind(&expires_at)
         .execute(&self.pool)
@@ -833,6 +955,10 @@ impl RealtimeState {
             status: "open".to_string(),
             game_id: None,
             target_username,
+            initial_fen: custom_fen,
+            white_time_ms,
+            black_time_ms,
+            odds_label,
             created_at: now_str,
             expires_at,
         };
@@ -952,7 +1078,10 @@ impl RealtimeState {
             AppError::Internal("Invalid time control in challenge".to_string())
         })?;
 
-        let mut rated = row.rated != 0 && !spec.is_unlimited;
+        let has_odds = row.initial_fen.is_some()
+            || row.white_time_ms.is_some()
+            || row.black_time_ms.is_some();
+        let mut rated = row.rated != 0 && !spec.is_unlimited && !has_odds;
         if rated {
             rated = can_be_rated(
                 &self.pool,
@@ -965,7 +1094,15 @@ impl RealtimeState {
         }
 
         let game_id = match self
-            .create_live_game(&white_user, &black_user, spec, rated)
+            .create_live_game_with_options(
+                &white_user,
+                &black_user,
+                spec,
+                rated,
+                row.initial_fen.as_deref(),
+                row.white_time_ms,
+                row.black_time_ms,
+            )
             .await
         {
             Ok(id) => id,
@@ -1054,25 +1191,67 @@ impl RealtimeState {
         spec: TimeControlSpec,
         rated: bool,
     ) -> Result<String, AppError> {
+        self.create_live_game_with_options(white_user, black_user, spec, rated, None, None, None)
+            .await
+    }
+
+    pub async fn create_live_game_with_options(
+        &self,
+        white_user: &UserRow,
+        black_user: &UserRow,
+        spec: TimeControlSpec,
+        rated: bool,
+        custom_initial_fen: Option<&str>,
+        custom_white_ms: Option<i64>,
+        custom_black_ms: Option<i64>,
+    ) -> Result<String, AppError> {
+        let requested_fen = custom_initial_fen
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(INITIAL_FEN);
+        let position = if requested_fen == INITIAL_FEN {
+            GamePosition::new()
+        } else {
+            GamePosition::from_fen(requested_fen)
+                .map_err(|msg| AppError::bad_request("INVALID_FEN", msg))?
+        };
+        let initial_fen = position.fen();
+        let white_ms = if spec.is_unlimited {
+            0
+        } else {
+            custom_white_ms.unwrap_or(spec.base_ms).max(1)
+        };
+        let black_ms = if spec.is_unlimited {
+            0
+        } else {
+            custom_black_ms.unwrap_or(spec.base_ms).max(1)
+        };
+        let has_odds = initial_fen != INITIAL_FEN
+            || (!spec.is_unlimited && (white_ms != spec.base_ms || black_ms != spec.base_ms));
+        let rated = rated && !spec.is_unlimited && !has_odds;
+        let clock = GameClock::new_with_times(spec, white_ms, black_ms, position.turn());
+
         let game_id = Uuid::new_v4().to_string();
         let now_str = Utc::now().to_rfc3339();
         let w_rating = rating_for_category(white_user, spec.category);
         let b_rating = rating_for_category(black_user, spec.category);
-        let pgn = build_pgn(
+        let pgn = build_pgn_with_fen(
             &white_user.username,
             &black_user.username,
             &now_str,
             spec.name,
             "*",
+            &initial_fen,
             &[],
         );
+        let final_fen = position.fen();
 
         sqlx::query(
             "INSERT INTO games (
                 id, white_id, black_id, opponent_type, bot_level, time_control, category, rated,
                 status, result, termination, initial_fen, final_fen, pgn, moves_json,
-                white_ms, black_ms, last_move_at, white_rating_before, black_rating_before, started_at
-             ) VALUES (?, ?, ?, 'human', NULL, ?, ?, ?, 'active', '*', NULL, ?, ?, ?, '[]', ?, ?, NULL, ?, ?, ?)",
+                white_ms, black_ms, initial_white_ms, initial_black_ms, last_move_at, white_rating_before, black_rating_before, started_at
+             ) VALUES (?, ?, ?, 'human', NULL, ?, ?, ?, 'active', '*', NULL, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, ?, ?, ?)",
         )
         .bind(&game_id)
         .bind(&white_user.id)
@@ -1080,11 +1259,13 @@ impl RealtimeState {
         .bind(spec.name)
         .bind(spec.category)
         .bind(if rated { 1_i64 } else { 0_i64 })
-        .bind(INITIAL_FEN)
-        .bind(INITIAL_FEN)
+        .bind(&initial_fen)
+        .bind(&final_fen)
         .bind(&pgn)
-        .bind(spec.base_ms)
-        .bind(spec.base_ms)
+        .bind(white_ms)
+        .bind(black_ms)
+        .bind(white_ms)
+        .bind(black_ms)
         .bind(w_rating)
         .bind(b_rating)
         .bind(&now_str)
@@ -1109,8 +1290,12 @@ impl RealtimeState {
             black_rating_before: Some(b_rating),
             white_rating_after: None,
             black_rating_after: None,
-            position: GamePosition::new(),
-            clock: GameClock::new(spec),
+            initial_fen,
+            position,
+            clock,
+            initial_white_ms: white_ms,
+            initial_black_ms: black_ms,
+            is_shared: false,
             moves: Vec::new(),
             pgn,
             started_at: now_str,
@@ -1151,7 +1336,7 @@ impl RealtimeState {
 
         let Some(game_arc) = game_arc else {
             // Fall back to DB for completed/aborted games not in memory
-            let detail = self
+            let mut detail = self
                 .get_game_detail_from_db(game_id)
                 .await
                 .map_err(|_| (WsErrorCode::NotFound, "Game not found".to_string()))?;
@@ -1159,7 +1344,7 @@ impl RealtimeState {
                 let is_participant = detail.white.id.as_deref() == Some(user_id)
                     || detail.black.id.as_deref() == Some(user_id);
                 if !is_participant {
-                    return Err((WsErrorCode::NotFound, "Game not found".to_string()));
+                    detail.anonymize_bot_player();
                 }
             }
             let chat = load_recent_chat_messages(&self.pool, game_id)
@@ -1171,9 +1356,9 @@ impl RealtimeState {
         };
 
         let now = Instant::now();
-        let (state_msg, opp_status_msg) = {
+        let (state_msg, opp_status_target) = {
             let mut g = game_arc.lock().await;
-            let mut opp_status = None;
+            let mut opp_status: Option<(&'static str, ServerWsMessage)> = None;
 
             if g.white_id.as_deref() == Some(user_id) {
                 let was_disconnected = g.white_conns.is_empty();
@@ -1181,11 +1366,14 @@ impl RealtimeState {
                 g.player_senders.insert(conn_id, ("white".to_string(), tx.clone()));
                 if was_disconnected {
                     g.dual_disconnect_deadline = None;
-                    opp_status = Some(ServerWsMessage::GameOpponentStatus {
-                        game_id: g.game_id.clone(),
-                        connected: true,
-                        grace_seconds_remaining: None,
-                    });
+                    opp_status = Some((
+                        "black",
+                        ServerWsMessage::GameOpponentStatus {
+                            game_id: g.game_id.clone(),
+                            connected: true,
+                            grace_seconds_remaining: None,
+                        },
+                    ));
                 }
             } else if g.black_id.as_deref() == Some(user_id) {
                 let was_disconnected = g.black_conns.is_empty();
@@ -1193,13 +1381,19 @@ impl RealtimeState {
                 g.player_senders.insert(conn_id, ("black".to_string(), tx.clone()));
                 if was_disconnected {
                     g.dual_disconnect_deadline = None;
-                    opp_status = Some(ServerWsMessage::GameOpponentStatus {
-                        game_id: g.game_id.clone(),
-                        connected: true,
-                        grace_seconds_remaining: None,
-                    });
+                    opp_status = Some((
+                        "white",
+                        ServerWsMessage::GameOpponentStatus {
+                            game_id: g.game_id.clone(),
+                            connected: true,
+                            grace_seconds_remaining: None,
+                        },
+                    ));
                 }
             } else {
+                if g.opponent_type == "bot" && !g.is_shared {
+                    return Err((WsErrorCode::NotFound, "Game not found".to_string()));
+                }
                 if !g.spectator_conns.contains_key(&conn_id)
                     && g.spectator_conns.len() >= self.config.max_spectators_per_game
                 {
@@ -1216,9 +1410,9 @@ impl RealtimeState {
         };
 
         let _ = tx.try_send(state_msg);
-        if let Some(msg) = opp_status_msg {
+        if let Some((target_color, msg)) = opp_status_target {
             let g = game_arc.lock().await;
-            g.broadcast(&msg);
+            g.broadcast_to_color(target_color, &msg);
         }
         Ok(())
     }
@@ -1239,18 +1433,30 @@ impl RealtimeState {
         let white_removed = g.white_conns.remove(&conn_id);
         let black_removed = g.black_conns.remove(&conn_id);
 
-        if (white_removed && g.white_conns.is_empty()) || (black_removed && g.black_conns.is_empty())
-        {
-            if g.status == "active" {
-                g.broadcast(&ServerWsMessage::GameOpponentStatus {
-                    game_id: g.game_id.clone(),
-                    connected: false,
-                    grace_seconds_remaining: Some(DISCONNECT_GRACE_SECS),
-                });
-                if g.white_conns.is_empty() && g.black_conns.is_empty() {
-                    g.dual_disconnect_deadline =
-                        Some(Instant::now() + Duration::from_secs(DISCONNECT_GRACE_SECS));
-                }
+        if g.status == "active" {
+            if white_removed && g.white_conns.is_empty() {
+                g.broadcast_to_color(
+                    "black",
+                    &ServerWsMessage::GameOpponentStatus {
+                        game_id: g.game_id.clone(),
+                        connected: false,
+                        grace_seconds_remaining: Some(DISCONNECT_GRACE_SECS),
+                    },
+                );
+            }
+            if black_removed && g.black_conns.is_empty() {
+                g.broadcast_to_color(
+                    "white",
+                    &ServerWsMessage::GameOpponentStatus {
+                        game_id: g.game_id.clone(),
+                        connected: false,
+                        grace_seconds_remaining: Some(DISCONNECT_GRACE_SECS),
+                    },
+                );
+            }
+            if (white_removed || black_removed) && g.white_conns.is_empty() && g.black_conns.is_empty() {
+                g.dual_disconnect_deadline =
+                    Some(Instant::now() + Duration::from_secs(DISCONNECT_GRACE_SECS));
             }
         }
     }
@@ -1339,12 +1545,13 @@ impl RealtimeState {
                 let mut next_moves = g.moves.clone();
                 next_moves.push(mv_rec.clone());
                 let pgn_res = applied.game_end.map(|(r, _)| r).unwrap_or("*");
-                let next_pgn = build_pgn(
+                let next_pgn = build_pgn_with_fen(
                     &g.white.username,
                     &g.black.username,
                     &g.started_at,
                     &g.time_control,
                     pgn_res,
+                    &g.initial_fen,
                     &next_moves,
                 );
                 let moves_json = serde_json::to_string(&next_moves).unwrap_or_else(|_| "[]".to_string());
@@ -1538,7 +1745,12 @@ impl RealtimeState {
             .player_color(user_id)
             .ok_or_else(|| (WsErrorCode::Unauthorized, "Not a player".to_string()))?;
 
-        let min_plies = if color == "white" { 1 } else { 2 };
+        let current_turn = if g.position.turn() == Color::White {
+            "white"
+        } else {
+            "black"
+        };
+        let min_plies = if current_turn == color { 2 } else { 1 };
         if g.moves.len() < min_plies {
             return Err((
                 WsErrorCode::InvalidPayload,
@@ -1605,13 +1817,13 @@ impl RealtimeState {
         let new_len = g.moves.len() - plies_to_undo;
         let next_moves = g.moves[..new_len].to_vec();
 
-        let new_pos = GamePosition::from_moves(&next_moves)
+        let new_pos = GamePosition::from_fen_and_moves(&g.initial_fen, &next_moves)
             .map_err(|e| (WsErrorCode::InvalidPayload, e))?;
 
         let (white_ms, black_ms) = if let Some(last) = next_moves.last() {
             (last.white_ms, last.black_ms)
         } else {
-            (g.clock.spec.base_ms, g.clock.spec.base_ms)
+            (g.initial_white_ms, g.initial_black_ms)
         };
         let next_clock = GameClock::restore(
             g.clock.spec,
@@ -1621,12 +1833,13 @@ impl RealtimeState {
             next_moves.len(),
             Instant::now(),
         );
-        let next_pgn = build_pgn(
+        let next_pgn = build_pgn_with_fen(
             &g.white.username,
             &g.black.username,
             &g.started_at,
             &g.time_control,
             "*",
+            &g.initial_fen,
             &next_moves,
         );
         let final_fen = new_pos.fen();
@@ -1634,7 +1847,7 @@ impl RealtimeState {
         let in_check = new_pos.in_check();
         let seq = next_moves.len();
         let moves_json = serde_json::to_string(&next_moves).unwrap_or_else(|_| "[]".to_string());
-        let is_empty = final_fen == INITIAL_FEN;
+        let is_empty = next_moves.is_empty();
 
         sqlx::query(
             "UPDATE games SET final_fen = ?, moves_json = ?, pgn = ?, white_ms = ?, black_ms = ?, last_move_at = CASE WHEN ? THEN NULL ELSE last_move_at END WHERE id = ?",
@@ -1768,7 +1981,15 @@ impl RealtimeState {
             .await
             .ok_or_else(|| (WsErrorCode::NotFound, "Game not found".to_string()))?;
 
-        let (prev_white_id, prev_black_id, tc, prev_rated) = {
+        let (
+            prev_white_id,
+            prev_black_id,
+            tc,
+            prev_rated,
+            prev_initial_fen,
+            prev_initial_white_ms,
+            prev_initial_black_ms,
+        ) = {
             let mut g = game_arc.lock().await;
             if g.status == "active" {
                 return Err((
@@ -1798,6 +2019,9 @@ impl RealtimeState {
                 g.black_id.clone(),
                 g.time_control.clone(),
                 g.rated,
+                g.initial_fen.clone(),
+                g.initial_white_ms,
+                g.initial_black_ms,
             )
         };
 
@@ -1836,7 +2060,16 @@ impl RealtimeState {
             game_arc.lock().await.rematch_game_id = None;
             return Err((WsErrorCode::InvalidPayload, "Invalid time control".to_string()));
         };
-        let mut rated = prev_rated && !spec.is_unlimited;
+        let custom_initial_fen = (prev_initial_fen != INITIAL_FEN).then_some(prev_initial_fen.as_str());
+        // Swap initial clock budgets so each player keeps their time-odds handicap when colors swap
+        let custom_white_ms = (!spec.is_unlimited && prev_initial_black_ms != spec.base_ms)
+            .then_some(prev_initial_black_ms);
+        let custom_black_ms = (!spec.is_unlimited && prev_initial_white_ms != spec.base_ms)
+            .then_some(prev_initial_white_ms);
+        let has_odds =
+            custom_initial_fen.is_some() || custom_white_ms.is_some() || custom_black_ms.is_some();
+
+        let mut rated = prev_rated && !spec.is_unlimited && !has_odds;
         if rated {
             rated = match can_be_rated(
                 &self.pool,
@@ -1856,7 +2089,15 @@ impl RealtimeState {
         }
 
         let new_game_id = match self
-            .create_live_game(&new_white, &new_black, spec, rated)
+            .create_live_game_with_options(
+                &new_white,
+                &new_black,
+                spec,
+                rated,
+                custom_initial_fen,
+                custom_white_ms,
+                custom_black_ms,
+            )
             .await
         {
             Ok(id) => id,
@@ -1891,6 +2132,26 @@ impl RealtimeState {
             .await
     }
 
+    pub async fn abort_game_if_active(&self, game_id: &str) -> Result<(), AppError> {
+        if let Some(arc) = self.get_live_game(game_id).await {
+            let mut g = arc.lock().await;
+            if g.status == "active" {
+                self.finalize_game_locked(&mut g, "aborted", "*", "aborted", false)
+                    .await?;
+            }
+        } else {
+            let now_str = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE games SET status = 'aborted', result = '*', termination = 'aborted', ended_at = ? WHERE id = ? AND status = 'active'",
+            )
+            .bind(&now_str)
+            .bind(game_id)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn finalize_game_locked(
         &self,
         g: &mut LiveGame,
@@ -1903,14 +2164,22 @@ impl RealtimeState {
             return Ok(());
         }
         let ended_at = Utc::now().to_rfc3339();
-        let effective_rated =
-            apply_rated && g.category != "unlimited" && g.moves.len() >= 2 && result != "*";
-        let next_pgn = build_pgn(
+        let has_odds = g.initial_fen != INITIAL_FEN
+            || (!g.clock.spec.is_unlimited
+                && (g.initial_white_ms != g.clock.spec.base_ms
+                    || g.initial_black_ms != g.clock.spec.base_ms));
+        let effective_rated = apply_rated
+            && !has_odds
+            && g.category != "unlimited"
+            && g.moves.len() >= 2
+            && result != "*";
+        let next_pgn = build_pgn_with_fen(
             &g.white.username,
             &g.black.username,
             &g.started_at,
             &g.time_control,
             result,
+            &g.initial_fen,
             &g.moves,
         );
         let final_fen = g.position.fen();
@@ -2201,6 +2470,7 @@ fn detail_to_live_state(
         white: detail.white.clone(),
         black: detail.black.clone(),
         your_color,
+        initial_fen: detail.initial_fen.clone(),
         fen: detail.final_fen.clone(),
         turn,
         in_check: false,

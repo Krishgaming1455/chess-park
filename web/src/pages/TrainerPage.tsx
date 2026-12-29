@@ -13,6 +13,7 @@ import {
   RotateCcw,
   RotateCw,
   Search,
+  Target,
   Undo2,
   Volume2,
   VolumeX,
@@ -20,9 +21,11 @@ import {
 } from 'lucide-react';
 import { CoachEvaluator } from '../chess/coachEvaluator';
 import { ChessBoard } from '../components/ChessBoard';
+import { MistakeTrainer } from '../components/MistakeTrainer';
 import { coachVoice, sanToSpoken } from '../services/coachVoice';
 import { usePreferences } from '../store/preferences';
 import {
+  getDeepOpeningVariations,
   getOpeningByEco,
   getStarterOpenings,
   loadEcoDataset,
@@ -55,7 +58,9 @@ export function TrainerPage() {
   const [state, setState] = useState<TrainerState | null>(null);
   const [playerSide, setPlayerSide] = useState<'w' | 'b'>('w');
   const [mode, setMode] = useState<TrainerMode>('mainline');
-  const [drillTab, setDrillTab] = useState<'openings' | 'traps'>('openings');
+  const [drillTab, setDrillTab] = useState<'openings' | 'traps' | 'mistakes'>(
+    ecoParam || idParam ? 'openings' : 'mistakes',
+  );
   const [selectedTrap, setSelectedTrap] = useState<OpeningTrap>(
     OPENING_TRAPS[0]
   );
@@ -172,6 +177,11 @@ export function TrainerPage() {
     if (!dataset || !searchQuery.trim()) return [];
     return searchOpenings(dataset, searchQuery, { limit: 15 });
   }, [dataset, searchQuery]);
+
+  const deepVariations = useMemo(() => {
+    if (!dataset || !state) return { extensions: [], related: [] };
+    return getDeepOpeningVariations(dataset, state.opening, 10);
+  }, [dataset, state]);
 
   const startSession = useCallback(
     (opening: EcoOpening, side: 'w' | 'b', nextMode: TrainerMode) => {
@@ -390,6 +400,7 @@ export function TrainerPage() {
   }
 
   const isTrapMode = drillTab === 'traps';
+  const isMistakeMode = drillTab === 'mistakes';
   const baseOrientation: 'white' | 'black' = isTrapMode
     ? selectedTrap.side === 'b'
       ? 'black'
@@ -430,19 +441,27 @@ export function TrainerPage() {
       <section className="rounded-xl border border-border-subtle bg-surface-panel p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            {isTrapMode ? (
+            {isMistakeMode ? (
+              <Target className="h-5 w-5 text-accent" />
+            ) : isTrapMode ? (
               <Flame className="h-5 w-5 text-accent" />
             ) : (
               <GraduationCap className="h-5 w-5 text-accent" />
             )}
             <div>
               <h1 className="text-lg font-bold text-ink-primary">
-                {isTrapMode ? 'Opening Trap Drills' : 'Opening Trainer'}
+                {isMistakeMode
+                  ? 'Mistake & Blunder Trainer'
+                  : isTrapMode
+                    ? 'Opening Trap Drills'
+                    : 'Opening Trainer'}
               </h1>
               <p className="text-xs text-ink-secondary">
-                {isTrapMode
-                  ? `${selectedTrap.eco} — ${selectedTrap.name}`
-                  : `${state.opening.eco} — ${state.opening.name}`}
+                {isMistakeMode
+                  ? 'Import games from Chess Park, Lichess, or Chess.com and practice fixing your mistakes'
+                  : isTrapMode
+                    ? `${selectedTrap.eco} — ${selectedTrap.name}`
+                    : `${state.opening.eco} — ${state.opening.name}`}
               </p>
             </div>
           </div>
@@ -510,9 +529,24 @@ export function TrainerPage() {
                 <Flame className="h-3 w-3 text-amber-400" />
                 Trap Drills
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDrillTab('mistakes');
+                  setShowHint(false);
+                }}
+                className={`inline-flex min-h-[34px] items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                  drillTab === 'mistakes'
+                    ? 'bg-surface-panel text-ink-primary shadow-xs'
+                    : 'text-ink-secondary'
+                }`}
+              >
+                <Target className="h-3 w-3 text-accent" />
+                My Mistakes
+              </button>
             </div>
 
-            {!isTrapMode && (
+            {!isTrapMode && !isMistakeMode && (
               <>
                 <div className="inline-flex rounded-lg border border-border-subtle bg-surface-elevated p-1 text-xs">
               <button
@@ -570,7 +604,7 @@ export function TrainerPage() {
           </div>
         </div>
 
-        {isTrapMode ? (
+        {isMistakeMode ? null : isTrapMode ? (
           <div className="space-y-3">
             <div className="flex flex-wrap gap-2">
               {OPENING_TRAPS.map((trap) => {
@@ -648,16 +682,52 @@ export function TrainerPage() {
                 >
                   <span className="mr-2 font-bold text-accent">{op.eco}</span>
                   <span className="font-medium text-ink-primary">{op.name}</span>
+                  <span className="ml-2 text-[10px] text-ink-muted tabular-nums">
+                    ({op.plyCount} plies)
+                  </span>
                 </button>
               ))}
             </div>
           )}
         </div>
+
+        {(deepVariations.extensions.length > 0 || deepVariations.related.length > 0) && (
+          <div className="space-y-1.5 border-t border-border-subtle pt-2.5">
+            <p className="text-[11px] font-medium text-ink-muted">
+              {deepVariations.extensions.length > 0
+                ? 'Continue Deeper Sub-Lines:'
+                : 'Deep Variations in this Family:'}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {(deepVariations.extensions.length > 0
+                ? deepVariations.extensions
+                : deepVariations.related
+              )
+                .slice(0, 6)
+                .map((v) => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => startSession(v, playerSide, mode)}
+                    className="inline-flex min-h-[30px] items-center gap-1.5 rounded-md border border-border-subtle bg-surface-bg px-2 py-1 text-[11px] text-ink-secondary hover:border-accent/50 hover:text-ink-primary cursor-pointer"
+                  >
+                    <span className="font-semibold text-accent">{v.eco}</span>
+                    <span className="truncate max-w-[220px]">{v.name}</span>
+                    <span className="text-[10px] text-ink-muted tabular-nums">
+                      {Math.ceil(v.plyCount / 2)}m
+                    </span>
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
           </>
         )}
       </section>
 
-      {isTrapMode ? (
+      {isMistakeMode ? (
+        <MistakeTrainer teacherVoice={teacherVoice} />
+      ) : isTrapMode ? (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,560px)_1fr] lg:items-start">
           <div className="mx-auto w-full min-w-0 max-w-[560px]">
             <ChessBoard
@@ -807,12 +877,33 @@ export function TrainerPage() {
           {state.status === 'completed' ? (
             <div className="flex items-start gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">
               <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-semibold">Line Completed!</p>
-                <p className="mt-0.5 text-emerald-300/80">
-                  You completed {state.opening.name}. Restart to drill again or
-                  pick another opening.
-                </p>
+              <div className="space-y-2">
+                <div>
+                  <p className="font-semibold">Line Completed!</p>
+                  <p className="mt-0.5 text-emerald-300/80">
+                    You completed {state.opening.name} ({state.opening.plyCount} plies).
+                  </p>
+                </div>
+                {(deepVariations.extensions.length > 0 ||
+                  deepVariations.related.length > 0) && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(deepVariations.extensions.length > 0
+                      ? deepVariations.extensions
+                      : deepVariations.related
+                    )
+                      .slice(0, 2)
+                      .map((nextOp) => (
+                        <button
+                          key={nextOp.id}
+                          type="button"
+                          onClick={() => startSession(nextOp, playerSide, mode)}
+                          className="rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/30 cursor-pointer"
+                        >
+                          Drill {nextOp.name.split(':').pop()?.trim() ?? nextOp.name} ({nextOp.plyCount}p)
+                        </button>
+                      ))}
+                  </div>
+                )}
               </div>
             </div>
           ) : evalFeedback ? (

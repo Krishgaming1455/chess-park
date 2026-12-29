@@ -197,6 +197,7 @@ export function ChessBoard({
   const prevSyncKeyRef = useRef<number | undefined>(boardSyncKey);
   const prevHadLastMoveRef = useRef<boolean>(Boolean(lastMove));
   const premoveTimerRef = useRef<number | null>(null);
+  const lastUserMoveAtRef = useRef<number>(0);
   const premoveOn = prefs.premoveEnabled;
   const [premoveQueue, setPremoveQueue] = useState<{ from: Key; to: Key }[]>([]);
   const premoveQueueRef = useRef(premoveQueue);
@@ -208,6 +209,7 @@ export function ChessBoard({
   const turnColorRef = useRef(turnColor);
   turnColorRef.current = turnColor;
   const displayFenRef = useRef(fen);
+  const prevRenderedFenRef = useRef<string>(fen);
 
   const [pendingPromo, setPendingPromo] = useState<{
     from: Key;
@@ -247,6 +249,15 @@ export function ChessBoard({
     }
     return computeDests(fen);
   }, [fen, movableColor, turnColor]);
+  const destsRef = useRef(dests);
+  destsRef.current = dests;
+
+  const cancelPendingPremoveTimer = () => {
+    if (premoveTimerRef.current !== null) {
+      window.clearTimeout(premoveTimerRef.current);
+      premoveTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -265,9 +276,15 @@ export function ChessBoard({
         showDests: true,
         events: {
           after: (orig, dest) => {
+            cancelPendingPremoveTimer();
+            if (premoveQueueRef.current.length > 0) {
+              premoveQueueRef.current = [];
+              setPremoveQueue([]);
+            }
             if (isPromotionMove(fenRef.current, orig, dest)) {
               setPendingPromo({ from: orig, to: dest });
             } else {
+              lastUserMoveAtRef.current = Date.now();
               onMoveRef.current?.(`${orig}${dest}`);
             }
           },
@@ -279,8 +296,16 @@ export function ChessBoard({
         castle: true,
         events: {
           set: (orig, dest) => {
-            if (!premoveOnRef.current || !movableColorRef.current) return;
-            if (turnColorRef.current === movableColorRef.current) return;
+            if (!premoveOnRef.current || !movableColorRef.current) {
+              cgRef.current?.cancelPremove();
+              return;
+            }
+            if (turnColorRef.current === movableColorRef.current) {
+              // User moved before server/bot acked and Chessground flipped turnColor early;
+              // clear internal premove so no phantom premove stays stuck.
+              cgRef.current?.cancelPremove();
+              return;
+            }
             const norm = normalizePremovePair(
               displayFenRef.current,
               orig,
@@ -288,10 +313,8 @@ export function ChessBoard({
               movableColorRef.current
             );
             setPremoveQueue((prev) => [...prev, norm]);
-            // Clear Chessground's single internal premove so user can chain another move immediately
-            window.setTimeout(() => {
-              cgRef.current?.cancelPremove();
-            }, 0);
+            // Clear Chessground's single-slot internal premove synchronously so user can chain
+            cgRef.current?.cancelPremove();
           },
         },
       },
@@ -333,6 +356,10 @@ export function ChessBoard({
 
   useEffect(() => {
     if (!cgRef.current) return;
+    const plyChanged =
+      plyCount !== undefined &&
+      prevPlyRef.current !== undefined &&
+      plyCount !== prevPlyRef.current;
     const plyRegressed =
       plyCount !== undefined &&
       prevPlyRef.current !== undefined &&
@@ -342,28 +369,61 @@ export function ChessBoard({
       prevSyncKeyRef.current !== undefined &&
       boardSyncKey !== prevSyncKeyRef.current;
     const lastMoveCleared = prevHadLastMoveRef.current && !lastMove;
+    const turnChanged = prevTurnRef.current !== turnColor;
     prevPlyRef.current = plyCount;
     prevSyncKeyRef.current = boardSyncKey;
     prevHadLastMoveRef.current = Boolean(lastMove);
 
-    const shouldResetQueue =
+    let shouldResetQueue =
       !premoveOn ||
       !movableColor ||
       lastMoveCleared ||
       plyRegressed ||
       syncTriggered;
 
-    if (shouldResetQueue && premoveQueueRef.current.length > 0) {
-      if (premoveTimerRef.current !== null) {
-        window.clearTimeout(premoveTimerRef.current);
-        premoveTimerRef.current = null;
+    // Resolve queued premove before calling cg.set so an illegal premove never
+    // flashes or leaves stale state in Chessground.
+    let nextAutoPremove: { uci: string } | null = null;
+    if (
+      !shouldResetQueue &&
+      movableColor &&
+      turnColor === movableColor &&
+      (turnChanged || plyChanged) &&
+      premoveQueueRef.current.length > 0
+    ) {
+      const [rawNext, ...rest] = premoveQueueRef.current;
+      const next = normalizePremovePair(fen, rawNext.from, rawNext.to, movableColor);
+      if (isLegalMoveInFen(fen, next.from, next.to)) {
+        premoveQueueRef.current = rest;
+        setPremoveQueue(rest);
+        const promoSuffix = isPromotionMove(fen, next.from, next.to) ? 'q' : '';
+        nextAutoPremove = { uci: `${next.from}${next.to}${promoSuffix}` };
+      } else {
+        shouldResetQueue = true;
       }
+    }
+
+    if (shouldResetQueue && premoveQueueRef.current.length > 0) {
+      cancelPendingPremoveTimer();
       premoveQueueRef.current = [];
       setPremoveQueue([]);
     }
 
+    if (syncTriggered || plyRegressed || lastMoveCleared) {
+      cancelPendingPremoveTimer();
+      cgRef.current.cancelMove();
+    }
+
+    const targetFen = shouldResetQueue ? fen : displayFen;
+    const fenChanged = targetFen !== prevRenderedFenRef.current;
+    prevRenderedFenRef.current = targetFen;
+    const clearUserShapes = syncTriggered || lastMoveCleared;
+    const preservedShapes = clearUserShapes
+      ? []
+      : [...(cgRef.current.state.drawable.shapes ?? [])];
+
     cgRef.current.set({
-      fen: shouldResetQueue ? fen : displayFen,
+      ...(fenChanged || syncTriggered ? { fen: targetFen } : {}),
       orientation,
       turnColor,
       lastMove,
@@ -371,9 +431,11 @@ export function ChessBoard({
       drawable: {
         enabled: true,
         visible: true,
+        eraseOnClick: true,
+        shapes: preservedShapes,
         autoShapes: shouldResetQueue ? (autoShapes ?? []) : combinedAutoShapes,
       },
-      draggable: { enabled: Boolean(movableColor) },
+      draggable: { enabled: Boolean(movableColor), showGhost: true },
       selectable: { enabled: Boolean(movableColor) },
       movable: {
         free: false,
@@ -387,31 +449,24 @@ export function ChessBoard({
         castle: true,
       },
     });
-    if (!premoveOn || shouldResetQueue) {
-      cgRef.current.cancelPremove();
-    } else if (
-      movableColor &&
-      turnColor === movableColor &&
-      prevTurnRef.current !== turnColor &&
-      premoveQueueRef.current.length > 0
-    ) {
-      const [rawNext, ...rest] = premoveQueueRef.current;
-      const next = normalizePremovePair(fen, rawNext.from, rawNext.to, movableColor);
-      if (isLegalMoveInFen(fen, next.from, next.to)) {
-        premoveQueueRef.current = rest;
-        setPremoveQueue(rest);
-        const promoSuffix = isPromotionMove(fen, next.from, next.to) ? 'q' : '';
-        if (premoveTimerRef.current !== null) {
-          window.clearTimeout(premoveTimerRef.current);
+
+    cgRef.current.cancelPremove();
+    lastUserMoveAtRef.current = 0;
+
+    if (nextAutoPremove) {
+      const { uci } = nextAutoPremove;
+      cancelPendingPremoveTimer();
+      premoveTimerRef.current = window.setTimeout(() => {
+        premoveTimerRef.current = null;
+        if (
+          premoveOnRef.current &&
+          movableColorRef.current &&
+          turnColorRef.current === movableColorRef.current
+        ) {
+          lastUserMoveAtRef.current = Date.now();
+          onMoveRef.current?.(uci);
         }
-        premoveTimerRef.current = window.setTimeout(() => {
-          premoveTimerRef.current = null;
-          onMoveRef.current?.(`${next.from}${next.to}${promoSuffix}`);
-        }, 15);
-      } else {
-        premoveQueueRef.current = [];
-        setPremoveQueue([]);
-      }
+      }, 15);
     }
     prevTurnRef.current = turnColor;
   }, [
@@ -434,16 +489,70 @@ export function ChessBoard({
     if (!pendingPromo) return;
     const { from, to } = pendingPromo;
     setPendingPromo(null);
+    lastUserMoveAtRef.current = Date.now();
     onMoveRef.current?.(`${from}${to}${role}`);
   };
 
   const handleCancelPromo = () => {
     setPendingPromo(null);
-    cgRef.current?.set({ fen: fenRef.current });
+    lastUserMoveAtRef.current = 0;
+    cgRef.current?.cancelMove();
+    cgRef.current?.set({
+      fen: fenRef.current,
+      turnColor: turnColorRef.current,
+      movable: {
+        free: false,
+        color: movableColorRef.current,
+        dests: destsRef.current,
+        showDests: true,
+      },
+    });
+  };
+
+  const healBoardIfDesynced = (button?: number) => {
+    if (typeof button === 'number' && button !== 0) return;
+    const cg = cgRef.current;
+    if (!cg || !movableColor || turnColor !== movableColor) return;
+    const st = cg.state;
+    const isDesynced =
+      st.turnColor !== turnColor ||
+      st.movable.color !== movableColor ||
+      !st.movable.dests;
+    if (
+      isDesynced &&
+      (lastUserMoveAtRef.current === 0 ||
+        Date.now() - lastUserMoveAtRef.current > 1200)
+    ) {
+      const preservedShapes = [...(st.drawable.shapes ?? [])];
+      cg.cancelMove();
+      cg.set({
+        fen: fenRef.current,
+        turnColor,
+        drawable: {
+          enabled: true,
+          visible: true,
+          eraseOnClick: true,
+          shapes: preservedShapes,
+        },
+        movable: {
+          free: false,
+          color: movableColor,
+          dests: destsRef.current,
+          showDests: true,
+        },
+        premovable: {
+          enabled: premoveOn,
+          showDests: true,
+          castle: true,
+        },
+      });
+    }
   };
 
   return (
     <div
+      onPointerDownCapture={(e) => healBoardIfDesynced(e.button)}
+      onTouchStartCapture={() => healBoardIfDesynced()}
       onContextMenu={(e) => {
         if (premoveQueue.length > 0) {
           e.preventDefault();

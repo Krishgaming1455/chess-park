@@ -7,7 +7,9 @@ import {
   Crown,
   GraduationCap,
   Info,
+  LayoutGrid,
   Menu,
+  MonitorSmartphone,
   Moon,
   Play,
   SearchCheck,
@@ -25,9 +27,14 @@ import { soundService } from '../services/sound';
 import { wsClient } from '../services/ws';
 import { useAuth } from '../store/auth';
 import { usePreferences } from '../store/preferences';
-import type { ChallengeSummary, ServerWsMessage } from '../types/contracts';
+import type {
+  ActiveGameSummary,
+  ChallengeSummary,
+  ServerWsMessage,
+} from '../types/contracts';
 import { AuthModal } from './AuthModal';
 import { DiscordNotice } from './DiscordNotice';
+import { SwitchDeviceModal } from './SwitchDeviceModal';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Lobby', icon: Crown, end: true },
@@ -35,6 +42,7 @@ const NAV_ITEMS = [
   { to: '/openings', label: 'Openings', icon: BookOpen, end: false },
   { to: '/trainer', label: 'Trainer', icon: GraduationCap, end: false },
   { to: '/review', label: 'Review', icon: SearchCheck, end: false },
+  { to: '/editor', label: 'Editor', icon: LayoutGrid, end: false },
   { to: '/tournaments', label: 'Tournaments', icon: Trophy, end: false },
   { to: '/friends', label: 'Friends', icon: Users, end: false },
 ];
@@ -53,10 +61,11 @@ interface PendingTournamentMatch {
 const TOURNAMENT_AUTOJOIN_MS = 2500;
 
 export function Layout({ children }: { children: ReactNode }) {
-  const { user, loading, openAuthModal } = useAuth();
+  const { user, loading, openAuthModal, openSwitchDevice } = useAuth();
   const { prefs, toggleTheme } = usePreferences();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [incomingChallenges, setIncomingChallenges] = useState<ChallengeSummary[]>([]);
+  const [myActiveGames, setMyActiveGames] = useState<ActiveGameSummary[]>([]);
   const [challengeBusyId, setChallengeBusyId] = useState<string | null>(null);
   const [challengeError, setChallengeError] = useState<string | null>(null);
   const [pendingTournamentMatch, setPendingTournamentMatch] =
@@ -130,14 +139,58 @@ export function Layout({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setIncomingChallenges([]);
+    setMyActiveGames([]);
     setChallengeError(null);
     setPendingTournamentMatch(null);
   }, [user?.id]);
 
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
+    const refreshActive = async () => {
+      try {
+        const list = await api.getMyActiveGames();
+        if (!cancelled) {
+          setMyActiveGames(list);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+    void refreshActive();
+    const interval = window.setInterval(() => {
+      void refreshActive();
+    }, 15_000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== 'hidden') {
+        void refreshActive();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [user?.id, location.pathname]);
+
+  useEffect(() => {
+    if (!user) return;
     wsClient.connect();
     const unsub = wsClient.subscribe((msg: ServerWsMessage) => {
+      if (msg.type === 'lobby:snapshot') {
+        const mine = msg.activeGames.filter(
+          (g) => g.white.id === user.id || g.black.id === user.id
+        );
+        setMyActiveGames(mine);
+        return;
+      }
+      if (msg.type === 'game:ended') {
+        setMyActiveGames((prev) => prev.filter((g) => g.gameId !== msg.gameId));
+        return;
+      }
       if (msg.type === 'lobby:direct_challenge') {
         setIncomingChallenges((prev) => {
           if (prev.some((c) => c.id === msg.challenge.id)) return prev;
@@ -293,7 +346,7 @@ export function Layout({ children }: { children: ReactNode }) {
     <div className="flex min-h-screen flex-col bg-surface-bg text-ink-primary">
       <header className="sticky top-0 z-40 border-b border-border-subtle bg-surface-panel/95 backdrop-blur-xs">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4">
-          <div className="flex items-center gap-4 lg:gap-6 min-w-0">
+          <div className="flex flex-1 items-center gap-2 lg:gap-3 xl:gap-5 min-w-0">
             <Link
               to="/"
               className="flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-bold tracking-tight text-ink-primary"
@@ -308,21 +361,24 @@ export function Layout({ children }: { children: ReactNode }) {
               <span>Chess Park</span>
             </Link>
 
-            <nav className="hidden md:flex items-center gap-1" aria-label="Primary">
+            <nav
+              className="hidden md:flex flex-1 items-center gap-0.5 xl:gap-1 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              aria-label="Primary"
+            >
               {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
                 <NavLink
                   key={to}
                   to={to}
                   end={end}
                   className={({ isActive }) =>
-                    `inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                    `inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-2 xl:px-2.5 py-1.5 text-xs lg:text-sm font-medium transition-colors ${
                       isActive
                         ? 'bg-accent-soft text-accent'
                         : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
                     }`
                   }
                 >
-                  <Icon className="h-4 w-4" />
+                  <Icon className="h-4 w-4 shrink-0" />
                   <span>{label}</span>
                 </NavLink>
               ))}
@@ -371,6 +427,25 @@ export function Layout({ children }: { children: ReactNode }) {
               }`}
             >
               <Settings className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                openSwitchDevice({
+                  redirectPath: location.pathname.startsWith('/game/')
+                    ? location.pathname
+                    : myActiveGames[0]
+                      ? `/game/${myActiveGames[0].gameId}`
+                      : '/',
+                  tab: 'send',
+                })
+              }
+              aria-label="Switch Device (PC / Phone)"
+              title="Switch Device (PC ↔ Phone)"
+              className="hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
+            >
+              <MonitorSmartphone className="h-4 w-4 text-accent" />
             </button>
 
             {loading ? (
@@ -468,6 +543,24 @@ export function Layout({ children }: { children: ReactNode }) {
                   </span>
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  openSwitchDevice({
+                    redirectPath: location.pathname.startsWith('/game/')
+                      ? location.pathname
+                      : myActiveGames[0]
+                        ? `/game/${myActiveGames[0].gameId}`
+                        : '/',
+                    tab: 'send',
+                  });
+                }}
+                className="flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3 text-sm font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
+              >
+                <MonitorSmartphone className="h-4 w-4 text-accent" />
+                <span>Switch Device (PC ↔ Phone)</span>
+              </button>
               <NavLink
                 to="/settings"
                 onClick={() => setMobileMenuOpen(false)}
@@ -503,6 +596,36 @@ export function Layout({ children }: { children: ReactNode }) {
 
       <DiscordNotice />
 
+      {(() => {
+        const resumable = myActiveGames.find(
+          (g) => location.pathname !== `/game/${g.gameId}`
+        );
+        if (!resumable) return null;
+        const opponent =
+          resumable.white.id === user?.id
+            ? resumable.black.username
+            : resumable.white.username;
+        return (
+          <div className="border-b border-emerald-500/30 bg-emerald-500/10">
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <MonitorSmartphone className="h-4 w-4 shrink-0 text-emerald-400" />
+                <span className="truncate font-medium text-ink-primary">
+                  Live game in progress vs <strong>{opponent}</strong> ({resumable.timeControl})
+                </span>
+              </div>
+              <Link
+                to={`/game/${encodeURIComponent(resumable.gameId)}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors"
+              >
+                <Play className="h-3 w-3" />
+                Continue on This Device
+              </Link>
+            </div>
+          </div>
+        );
+      })()}
+
       <main className="mx-auto w-full max-w-7xl flex-1 px-3 sm:px-4 py-3 sm:py-6">
         {children}
       </main>
@@ -525,6 +648,7 @@ export function Layout({ children }: { children: ReactNode }) {
       </footer>
 
       <AuthModal />
+      <SwitchDeviceModal />
 
       {pendingTournamentMatch && (
         <div
