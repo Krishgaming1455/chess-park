@@ -327,22 +327,41 @@ export function ChessBoard({
       selectable: { enabled: Boolean(movableColor) },
     });
     cgRef.current = cg;
+    const clearBounds = () => {
+      cgRef.current?.state.dom.bounds.clear();
+    };
+    const containerEl = containerRef.current;
+    // Always invalidate Chessground's cached DOMRect on layout/viewport shifts and right before
+    // any pointer/touch interaction so taps never land on the wrong square (e.g. c2 -> c3).
+    containerEl.addEventListener('pointerdown', clearBounds, { capture: true, passive: true });
+    containerEl.addEventListener('touchstart', clearBounds, { capture: true, passive: true });
+    containerEl.addEventListener('mousedown', clearBounds, { capture: true, passive: true });
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    vv?.addEventListener('resize', clearBounds, { passive: true });
+    vv?.addEventListener('scroll', clearBounds, { passive: true });
+
     let rafId = 0;
     const ro =
       typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
             cancelAnimationFrame(rafId);
             rafId = requestAnimationFrame(() => {
+              cgRef.current?.state.dom.bounds.clear();
               cgRef.current?.redrawAll();
             });
           })
         : null;
-    if (ro && containerRef.current) {
-      ro.observe(containerRef.current);
+    if (ro && containerEl) {
+      ro.observe(containerEl);
     }
     return () => {
       cancelAnimationFrame(rafId);
       ro?.disconnect();
+      containerEl.removeEventListener('pointerdown', clearBounds, true);
+      containerEl.removeEventListener('touchstart', clearBounds, true);
+      containerEl.removeEventListener('mousedown', clearBounds, true);
+      vv?.removeEventListener('resize', clearBounds);
+      vv?.removeEventListener('scroll', clearBounds);
       if (premoveTimerRef.current !== null) {
         window.clearTimeout(premoveTimerRef.current);
         premoveTimerRef.current = null;
@@ -510,6 +529,7 @@ export function ChessBoard({
   };
 
   const healBoardIfDesynced = (button?: number) => {
+    cgRef.current?.state.dom.bounds.clear();
     if (typeof button === 'number' && button !== 0) return;
     const cg = cgRef.current;
     if (!cg || !movableColor || turnColor !== movableColor) return;

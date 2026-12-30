@@ -243,7 +243,9 @@ export function ReviewPage() {
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
 
   const [analyzing, setAnalyzing] = useState(false);
-  const [analysisDepth, setAnalysisDepth] = useState<12 | 15 | 18 | 20>(12);
+  const [analysisDepth, setAnalysisDepth] = useState<10 | 12 | 14 | 16>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 10 : 12
+  );
   const [ecoYield, setEcoYield] = useState(false);
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
   const [partialMoves, setPartialMoves] = useState<AnalyzedMove[]>([]);
@@ -1201,6 +1203,132 @@ export function ReviewPage() {
     );
   };
 
+  const renderNavControls = (extraClass = '') => (
+    <div className={`items-center justify-between gap-2 ${extraClass || 'flex'}`}>
+      <div className="flex flex-1 items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            setRetryPly(null);
+            if (followUpTree && exploreMoves.length === 0) {
+              setFollowUpTree(null);
+            } else {
+              setCurrentPly(0);
+            }
+          }}
+          disabled={
+            !(followUpTree && exploreMoves.length === 0) &&
+            currentPly === 0
+          }
+          aria-label={
+            followUpTree && exploreMoves.length === 0
+              ? 'Back to main line'
+              : 'First move'
+          }
+          title={
+            followUpTree && exploreMoves.length === 0
+              ? 'Back to main line'
+              : 'First move'
+          }
+          className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
+        >
+          <ChevronFirst className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setRetryPly(null);
+            if (followUpTree && exploreMoves.length === 0) {
+              if (followUpTree.cursor > 1) {
+                setFollowUpTree((prev) =>
+                  prev
+                    ? { ...prev, cursor: Math.max(0, prev.cursor - 1) }
+                    : null
+                );
+              } else {
+                setFollowUpTree(null);
+              }
+            } else {
+              setCurrentPly((p) => Math.max(0, p - 1));
+            }
+          }}
+          disabled={
+            !(followUpTree && exploreMoves.length === 0) &&
+            currentPly === 0
+          }
+          aria-label="Previous move"
+          className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
+        >
+          <ChevronLeft className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setRetryPly(null);
+            if (followUpTree && exploreMoves.length === 0) {
+              setFollowUpTree((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      cursor: Math.min(
+                        followUpActiveSteps.length,
+                        prev.cursor + 1
+                      ),
+                    }
+                  : null
+              );
+            } else {
+              setCurrentPly((p) => Math.min(totalPlies, p + 1));
+            }
+          }}
+          disabled={
+            followUpTree && exploreMoves.length === 0
+              ? followUpTree.cursor >= followUpActiveSteps.length
+              : currentPly >= totalPlies
+          }
+          aria-label="Next move"
+          className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
+        >
+          <ChevronRight className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setRetryPly(null);
+            if (followUpTree && exploreMoves.length === 0) {
+              setFollowUpTree((prev) =>
+                prev
+                  ? { ...prev, cursor: followUpActiveSteps.length }
+                  : null
+              );
+            } else {
+              setCurrentPly(totalPlies);
+            }
+          }}
+          disabled={
+            followUpTree && exploreMoves.length === 0
+              ? followUpTree.cursor >= followUpActiveSteps.length
+              : currentPly >= totalPlies
+          }
+          aria-label="Last move"
+          className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
+        >
+          <ChevronLast className="h-4 w-4" />
+        </button>
+      </div>
+      <button
+        type="button"
+        onClick={() =>
+          setOrientation((o) => (o === 'white' ? 'black' : 'white'))
+        }
+        aria-label="Flip board"
+        className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-secondary hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
+      >
+        <RotateCw className="h-4 w-4" />
+      </button>
+    </div>
+  );
+
   const isMistakeLike =
     currentAnalyzed &&
     (currentAnalyzed.classification === 'inaccuracy' ||
@@ -1241,14 +1369,14 @@ export function ReviewPage() {
           <div className="flex flex-wrap items-center gap-2">
             <div
               className="inline-flex rounded-lg border border-border-subtle bg-surface-elevated p-0.5 text-xs"
-              title="Analysis search depth (minimum 12, up to 20 max)"
+              title="Analysis search depth (10 fastest for phones, up to 16 max)"
             >
               {(
                 [
-                  [12, 'd12', 'Standard minimum depth 12 (Fastest)'],
-                  [15, 'd15', 'Balanced depth 15'],
-                  [18, 'd18', 'Deep depth 18'],
-                  [20, 'd20', 'Maximum depth 20'],
+                  [10, 'd10', 'Fast depth 10 (Best for phones)'],
+                  [12, 'd12', 'Standard balanced depth 12'],
+                  [14, 'd14', 'Strong depth 14'],
+                  [16, 'd16', 'Deep depth 16 (Slower on phones)'],
                 ] as const
               ).map(([d, label, hint]) => (
                 <button
@@ -1705,6 +1833,7 @@ export function ReviewPage() {
               </div>
             </div>
             {renderReviewPlayerBar(bottomColor)}
+            {renderNavControls('flex lg:hidden')}
           </div>
 
           {/* Analysis Sidebar */}
@@ -1926,130 +2055,8 @@ export function ReviewPage() {
               />
             )}
 
-            {/* Navigation Controls (pinned above variable-height cards so buttons never jump) */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex flex-1 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRetryPly(null);
-                    if (followUpTree && exploreMoves.length === 0) {
-                      setFollowUpTree(null);
-                    } else {
-                      setCurrentPly(0);
-                    }
-                  }}
-                  disabled={
-                    !(followUpTree && exploreMoves.length === 0) &&
-                    currentPly === 0
-                  }
-                  aria-label={
-                    followUpTree && exploreMoves.length === 0
-                      ? 'Back to main line'
-                      : 'First move'
-                  }
-                  title={
-                    followUpTree && exploreMoves.length === 0
-                      ? 'Back to main line'
-                      : 'First move'
-                  }
-                  className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
-                >
-                  <ChevronFirst className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRetryPly(null);
-                    if (followUpTree && exploreMoves.length === 0) {
-                      if (followUpTree.cursor > 1) {
-                        setFollowUpTree((prev) =>
-                          prev
-                            ? { ...prev, cursor: Math.max(0, prev.cursor - 1) }
-                            : null
-                        );
-                      } else {
-                        setFollowUpTree(null);
-                      }
-                    } else {
-                      setCurrentPly((p) => Math.max(0, p - 1));
-                    }
-                  }}
-                  disabled={
-                    !(followUpTree && exploreMoves.length === 0) &&
-                    currentPly === 0
-                  }
-                  aria-label="Previous move"
-                  className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
-                >
-                  <ChevronLeft className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRetryPly(null);
-                    if (followUpTree && exploreMoves.length === 0) {
-                      setFollowUpTree((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              cursor: Math.min(
-                                followUpActiveSteps.length,
-                                prev.cursor + 1
-                              ),
-                            }
-                          : null
-                      );
-                    } else {
-                      setCurrentPly((p) => Math.min(totalPlies, p + 1));
-                    }
-                  }}
-                  disabled={
-                    followUpTree && exploreMoves.length === 0
-                      ? followUpTree.cursor >= followUpActiveSteps.length
-                      : currentPly >= totalPlies
-                  }
-                  aria-label="Next move"
-                  className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
-                >
-                  <ChevronRight className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRetryPly(null);
-                    if (followUpTree && exploreMoves.length === 0) {
-                      setFollowUpTree((prev) =>
-                        prev
-                          ? { ...prev, cursor: followUpActiveSteps.length }
-                          : null
-                      );
-                    } else {
-                      setCurrentPly(totalPlies);
-                    }
-                  }}
-                  disabled={
-                    followUpTree && exploreMoves.length === 0
-                      ? followUpTree.cursor >= followUpActiveSteps.length
-                      : currentPly >= totalPlies
-                  }
-                  aria-label="Last move"
-                  className="inline-flex h-10 flex-1 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
-                >
-                  <ChevronLast className="h-4 w-4" />
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setOrientation((o) => (o === 'white' ? 'black' : 'white'))
-                }
-                aria-label="Flip board"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-ink-secondary hover:bg-surface-hover hover:text-ink-primary cursor-pointer"
-              >
-                <RotateCw className="h-4 w-4" />
-              </button>
-            </div>
+            {/* Navigation Controls (right under the board on mobile; pinned in sidebar on desktop) */}
+            {renderNavControls('hidden lg:flex')}
 
             {/* Free Explore / Multi-Move Variation Banner */}
             {latestExplore && (

@@ -171,8 +171,8 @@ export function PostGameSummaryCard({
 
     void engine
       .startAnalysis(pgnOrMoves, {
-        depth: 8,
-        movetimeMs: 80,
+        depth: 6,
+        movetimeMs: 60,
         skipCacheWrite: true,
         signal: controller.signal,
         onProgress: (p) => setProgressPct(p.percent),
