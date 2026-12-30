@@ -208,9 +208,43 @@ body {
 
 .cg-wrap coords {
   font-weight: 700;
-  font-size: 11px;
+  font-size: 10px;
+  line-height: 1;
   text-shadow: none;
   opacity: 0.95;
+}
+
+/* Chess.com-style corner placement: ranks at top-left, files at bottom-right (never clipped or offset) */
+.cg-wrap coords.ranks {
+  left: 0;
+  top: 0;
+  width: auto;
+  height: 100%;
+}
+
+.cg-wrap coords.ranks coord {
+  flex: 1 1 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 2px 0 0 3px;
+  transform: none;
+}
+
+.cg-wrap coords.files {
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: auto;
+  text-transform: lowercase;
+  text-align: right;
+}
+
+.cg-wrap coords.files coord {
+  flex: 1 1 0;
+  text-align: right;
+  padding: 0 3px 2px 0;
+  line-height: 1;
 }
 
 /* Override Chessground's default rank coord parity (ranks sit on the left a/h edge here, not right) */

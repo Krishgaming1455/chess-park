@@ -276,6 +276,42 @@ async fn test_friends_api_lifecycle() {
     assert_eq!(list_b2["friends"].as_array().unwrap().len(), 1);
     assert_eq!(list_b2["friends"][0]["username"], name_a);
 
+    // 9b. Accepted friend can see A's unshared bot games; stranger cannot
+    let (cookie_c, _) = create_guest(&app).await;
+    let (st, bot_created) = request_json(
+        &app,
+        "POST",
+        "/api/v1/games/bot",
+        &cookie_a,
+        Some(json!({
+            "playerColor": "white",
+            "botLevel": 3,
+            "timeControl": "5+0",
+            "result": "1-0",
+            "termination": "resignation",
+            "moves": ["e2e4", "e7e5"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let bot_gid = bot_created["gameId"].as_str().unwrap();
+
+    // Friend B sees A's bot game on profile and real username on game detail
+    let (st, prof_b) = request_json(&app, "GET", &format!("/api/v1/users/{name_a}"), &cookie_b, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prof_b["recentGames"].as_array().unwrap().iter().any(|g| g["gameId"] == bot_gid));
+    let (st, detail_b) = request_json(&app, "GET", &format!("/api/v1/games/{bot_gid}"), &cookie_b, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_b["white"]["username"], name_a);
+
+    // Stranger C cannot see A's bot game on profile and sees Anonymous on detail
+    let (st, prof_c) = request_json(&app, "GET", &format!("/api/v1/users/{name_a}"), &cookie_c, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prof_c["recentGames"].as_array().unwrap().is_empty());
+    let (st, detail_c) = request_json(&app, "GET", &format!("/api/v1/games/{bot_gid}"), &cookie_c, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_c["white"]["username"], "Anonymous");
+
     // 10. Remove friend via DELETE -> 204 No Content
     let friendship_id = list_a2["friends"][0]["id"].as_str().unwrap();
     let (st, _) = request_json(
@@ -287,6 +323,11 @@ async fn test_friends_api_lifecycle() {
     )
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Former friend B can no longer see A's unshared bot game
+    let (st, prof_b_after) = request_json(&app, "GET", &format!("/api/v1/users/{name_a}"), &cookie_b, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prof_b_after["recentGames"].as_array().unwrap().is_empty());
 
     let (_, list_a3) = request_json(&app, "GET", "/api/v1/friends", &cookie_a, None).await;
     assert_eq!(list_a3["friends"].as_array().unwrap().len(), 0);

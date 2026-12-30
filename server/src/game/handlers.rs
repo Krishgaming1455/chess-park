@@ -3,7 +3,7 @@ use crate::{
     clock::TimeControlSpec,
     game::{
         chess_logic::{build_pgn_with_fen, validate_bot_moves_with_fen},
-        manager::{ChallengeRow, GameRow},
+        manager::{are_accepted_friends, can_view_unshared_bot_game, ChallengeRow, GameRow},
         types::{
             AcceptChallengeResponse, CompletedGameSummary, CreateChallengeRequest, GameDetail,
             PublicProfile, RatingHistoryPoint, SaveBotGameRequest, SaveBotGameResponse,
@@ -237,11 +237,14 @@ async fn search_games_by_fen(
     for row in rows {
         let mut summary = state.realtime.completed_summary_from_row(row).await?;
         if summary.opponent_type == "bot" && !summary.is_shared {
-            let is_participant = caller_id.as_deref().is_some_and(|uid| {
-                summary.white.id.as_deref() == Some(uid)
-                    || summary.black.id.as_deref() == Some(uid)
-            });
-            if !is_participant {
+            let can_view = can_view_unshared_bot_game(
+                &state.pool,
+                caller_id.as_deref(),
+                summary.white.id.as_deref(),
+                summary.black.id.as_deref(),
+            )
+            .await;
+            if !can_view {
                 summary.anonymize_bot_player();
             }
         }
@@ -301,10 +304,14 @@ async fn get_game(
             ended_at: g.ended_at.clone(),
         };
         if detail.opponent_type == "bot" && !detail.is_shared {
-            let is_participant = caller_id.as_deref().is_some_and(|uid| {
-                g.white_id.as_deref() == Some(uid) || g.black_id.as_deref() == Some(uid)
-            });
-            if !is_participant {
+            let can_view = can_view_unshared_bot_game(
+                &state.pool,
+                caller_id.as_deref(),
+                g.white_id.as_deref(),
+                g.black_id.as_deref(),
+            )
+            .await;
+            if !can_view {
                 anonymize_bot_detail(&mut detail);
             }
         }
@@ -318,11 +325,14 @@ async fn get_game(
                     .await
                     .ok()
                     .map(|(_, u)| u.id);
-                let is_participant = caller_id.as_deref().is_some_and(|uid| {
-                    detail.white.id.as_deref() == Some(uid)
-                        || detail.black.id.as_deref() == Some(uid)
-                });
-                if !is_participant {
+                let can_view = can_view_unshared_bot_game(
+                    &state.pool,
+                    caller_id.as_deref(),
+                    detail.white.id.as_deref(),
+                    detail.black.id.as_deref(),
+                )
+                .await;
+                if !can_view {
                     anonymize_bot_detail(&mut detail);
                 }
             }
@@ -359,10 +369,14 @@ async fn get_game_pgn(
             }
         }
         if g.opponent_type == "bot" && !g.is_shared {
-            let is_participant = caller_id.as_deref().is_some_and(|uid| {
-                g.white_id.as_deref() == Some(uid) || g.black_id.as_deref() == Some(uid)
-            });
-            if !is_participant {
+            let can_view = can_view_unshared_bot_game(
+                &state.pool,
+                caller_id.as_deref(),
+                g.white_id.as_deref(),
+                g.black_id.as_deref(),
+            )
+            .await;
+            if !can_view {
                 let anon_white = !g.white.is_bot.unwrap_or(false);
                 let anon_black = !g.black.is_bot.unwrap_or(false);
                 crate::game::chess_logic::anonymize_pgn_headers(&g.pgn, anon_white, anon_black)
@@ -380,11 +394,14 @@ async fn get_game_pgn(
                         .await
                         .ok()
                         .map(|(_, u)| u.id);
-                    let is_participant = caller_id.as_deref().is_some_and(|uid| {
-                        detail.white.id.as_deref() == Some(uid)
-                            || detail.black.id.as_deref() == Some(uid)
-                    });
-                    if !is_participant {
+                    let can_view = can_view_unshared_bot_game(
+                        &state.pool,
+                        caller_id.as_deref(),
+                        detail.white.id.as_deref(),
+                        detail.black.id.as_deref(),
+                    )
+                    .await;
+                    if !can_view {
                         anonymize_bot_detail(&mut detail);
                     }
                 }
@@ -666,12 +683,32 @@ async fn get_public_profile(
         .ok()
         .map(|(_, u)| u.id);
     let is_owner = caller_id.as_deref() == Some(user.id.as_str());
+    let is_friend = if is_owner {
+        false
+    } else if let Some(ref cid) = caller_id {
+        are_accepted_friends(&state.pool, cid, &user.id).await
+    } else {
+        false
+    };
     let games_limit = query.limit.unwrap_or(25).clamp(1, 200);
 
     let game_rows: Vec<GameRow> = if is_owner {
         sqlx::query_as(
             "SELECT * FROM games
              WHERE status IN ('completed', 'aborted') AND (white_id = ? OR black_id = ?)
+             ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ?",
+        )
+        .bind(&user.id)
+        .bind(&user.id)
+        .bind(games_limit)
+        .fetch_all(&state.pool)
+        .await?
+    } else if is_friend {
+        sqlx::query_as(
+            "SELECT * FROM games
+             WHERE status IN ('completed', 'aborted')
+               AND (white_id = ? OR black_id = ?)
+               AND (opponent_type = 'bot' OR is_public = 1 OR is_shared = 1)
              ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ?",
         )
         .bind(&user.id)

@@ -182,6 +182,45 @@ export interface AnalysisOptions {
   yieldMs?: number;
   /** Skip persisting the result to the local review cache (used by quick post-game previews). */
   skipCacheWrite?: boolean;
+  /** Optional cap on parallel Stockfish WASM workers (defaults to auto based on device CPU/RAM). */
+  maxWorkers?: number;
+  /** Use all detected CPU threads (still respecting basic browser RAM safety). */
+  useAllCores?: boolean;
+}
+
+export function getMaxSafeWorkerCount(): number {
+  if (typeof navigator === 'undefined') return 1;
+  const cores = Math.max(1, navigator.hardwareConcurrency || 2);
+  const memGb = (navigator as { deviceMemory?: number }).deviceMemory;
+  // Each lite-single Stockfish WASM worker uses ~20–30 MB RAM; cap only if device reports very low RAM
+  if (memGb !== undefined && memGb <= 2) return Math.min(cores, 2);
+  if (memGb !== undefined && memGb <= 4) return Math.min(cores, 4);
+  return Math.min(cores, 32);
+}
+
+function getRecommendedWorkerCount(
+  yieldMs?: number,
+  maxWorkers?: number,
+  useAllCores?: boolean,
+): number {
+  if (yieldMs && yieldMs > 0) return 1;
+  if (typeof navigator === 'undefined') return 1;
+  if (useAllCores) {
+    const all = getMaxSafeWorkerCount();
+    return maxWorkers !== undefined ? Math.max(1, Math.min(all, maxWorkers)) : all;
+  }
+  const cores = Math.max(1, navigator.hardwareConcurrency || 2);
+  const memGb = (navigator as { deviceMemory?: number }).deviceMemory;
+  let count: number;
+  if (cores <= 2 || (memGb !== undefined && memGb <= 2)) {
+    count = 1;
+  } else if (cores <= 4 || (memGb !== undefined && memGb <= 4)) {
+    count = 2;
+  } else {
+    // Leave 1 core free in Auto mode; cap at 8 (users can pick Max to use every thread)
+    count = Math.min(8, Math.max(2, cores - 1));
+  }
+  return maxWorkers !== undefined ? Math.max(1, Math.min(count, maxWorkers)) : count;
 }
 
 export interface ParsedGameMove {
@@ -622,7 +661,7 @@ export function parseGameInput(pgnOrMoves: string | string[]): ParsedGameInput {
 }
 
 function hashCacheKey(initialFen: string, moves: ParsedGameMove[], depth: number): string {
-  const payload = `${initialFen}|${moves.map((m) => m.uci).join(' ')}|d${depth}|v8`;
+  const payload = `${initialFen}|${moves.map((m) => m.uci).join(' ')}|d${depth}|v9`;
   let hash = 0x811c9dc5;
   for (let i = 0; i < payload.length; i++) {
     hash ^= payload.charCodeAt(i);
@@ -878,16 +917,95 @@ export class ReviewEngine {
         throw new StockfishAbortedError('Analysis cancelled');
       }
 
-      await this.worker.init();
-      await this.worker.newGame();
-
       const totalPlies = parsed.moves.length;
-      const initialEval = await this.evaluatePosition(
-        parsed.initialFen,
-        depth,
-        movetimeMs,
-        controller.signal,
-      );
+      const allFens = [parsed.initialFen, ...parsed.moves.map((m) => m.fen)];
+      const workerCount =
+        totalPlies >= 2
+          ? Math.min(
+              allFens.length,
+              getRecommendedWorkerCount(
+                options.yieldMs,
+                options.maxWorkers,
+                options.useAllCores,
+              ),
+            )
+          : 1;
+
+      const evals = new Array<PositionEval>(allFens.length);
+
+      if (workerCount > 1) {
+        const extraWorkers = Array.from(
+          { length: workerCount - 1 },
+          () => new StockfishWorker(),
+        );
+        const pool = [this.worker, ...extraWorkers];
+        const abortPool = () => {
+          for (const w of pool) w.stop();
+        };
+        controller.signal.addEventListener('abort', abortPool, { once: true });
+        try {
+          await Promise.all(
+            pool.map(async (w) => {
+              await w.init();
+              await w.newGame();
+            }),
+          );
+          let nextPosIdx = 0;
+          let completedPos = 0;
+          const runWorker = async (w: StockfishWorker) => {
+            while (!controller.signal.aborted) {
+              const idx = nextPosIdx++;
+              if (idx >= allFens.length) return;
+              evals[idx] = await evaluateFenWithWorker(
+                w,
+                allFens[idx],
+                depth,
+                movetimeMs,
+                3,
+                controller.signal,
+              );
+              completedPos += 1;
+              if (!controller.signal.aborted && totalPlies > 0) {
+                const approxPlies = Math.min(
+                  totalPlies,
+                  Math.max(0, completedPos - 1),
+                );
+                options.onProgress?.({
+                  completedPlies: approxPlies,
+                  totalPlies,
+                  percent: Math.min(
+                    99,
+                    Math.round((completedPos / allFens.length) * 100),
+                  ),
+                });
+              }
+            }
+          };
+          await Promise.all(pool.map((w) => runWorker(w)));
+          if (controller.signal.aborted) {
+            throw new StockfishAbortedError('Analysis cancelled');
+          }
+        } catch (err) {
+          controller.abort();
+          throw err;
+        } finally {
+          controller.signal.removeEventListener('abort', abortPool);
+          for (const w of extraWorkers) {
+            w.terminate();
+          }
+        }
+      } else {
+        await this.worker.init();
+        await this.worker.newGame();
+        evals[0] = await this.evaluatePosition(
+          parsed.initialFen,
+          depth,
+          movetimeMs,
+          controller.signal,
+        );
+      }
+
+      const initialEval = evals[0];
 
       if (totalPlies === 0) {
         const emptyResult: ReviewAnalysisResult = {
@@ -941,12 +1059,14 @@ export class ReviewEngine {
         }
 
         const move = parsed.moves[i];
-        const nextEval = await this.evaluatePosition(
-          move.fen,
-          depth,
-          movetimeMs,
-          controller.signal,
-        );
+        const nextEval =
+          evals[i + 1] ??
+          (await this.evaluatePosition(
+            move.fen,
+            depth,
+            movetimeMs,
+            controller.signal,
+          ));
         const nextWinWhite = cpToWinProbWhite(nextEval.evalCp, nextEval.evalMate);
 
         const moverWinBefore = move.color === 'w' ? prevWinWhite : 1 - prevWinWhite;
@@ -1011,6 +1131,7 @@ export class ReviewEngine {
           } else if (
             (classification === 'mistake' || classification === 'blunder') &&
             moverWinAfter >= 0.44 &&
+            !isSacrificeCandidate(move.fen, move.uci) &&
             (moverWinBefore >= 0.68 ||
               (analyzedMoves.length > 0 &&
                 (analyzedMoves[analyzedMoves.length - 1].classification ===

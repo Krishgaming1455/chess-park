@@ -47,6 +47,7 @@ import {
 import {
   ACCURACY_FORMULA_NOTE,
   estimatePerformanceElo,
+  getMaxSafeWorkerCount,
   parseGameInput,
   ReviewEngine,
   StockfishAbortedError,
@@ -246,7 +247,7 @@ export function ReviewPage() {
   const [analysisDepth, setAnalysisDepth] = useState<10 | 12 | 14 | 16>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 10 : 12
   );
-  const [ecoYield, setEcoYield] = useState(false);
+  const [cpuMode, setCpuMode] = useState<'eco' | 'auto' | 'max'>('auto');
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
   const [partialMoves, setPartialMoves] = useState<AnalyzedMove[]>([]);
   const [analysis, setAnalysis] = useState<ReviewAnalysisResult | null>(null);
@@ -615,7 +616,7 @@ export function ReviewPage() {
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const analysisYieldMs = ecoYield ? 45 : 0;
+    const analysisYieldMs = cpuMode === 'eco' ? 45 : 0;
 
     if (totalPlies === 0 && parsed) {
       setPositionEvaluating(true);
@@ -655,6 +656,7 @@ export function ReviewPage() {
       const result = await engineRef.current.startAnalysis(rawSource, {
         depth: analysisDepth,
         yieldMs: analysisYieldMs,
+        useAllCores: cpuMode === 'max',
         bypassCache: isReanalyze,
         signal: controller.signal,
         onProgress: (prog) => {
@@ -1396,19 +1398,37 @@ export function ReviewPage() {
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setEcoYield((v) => !v)}
-              disabled={analyzing}
-              title="Eco CPU mode: pauses briefly between moves so video & other apps stay smooth"
-              className={`inline-flex min-h-[38px] items-center rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 ${
-                ecoYield
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                  : 'border-border-subtle bg-surface-elevated text-ink-secondary hover:text-ink-primary'
-              }`}
+            <div
+              className="inline-flex rounded-lg border border-border-subtle bg-surface-elevated p-0.5 text-xs"
+              title="CPU threads for analysis"
             >
-              Eco
-            </button>
+              {(
+                [
+                  ['eco', 'Eco', '1 worker + pauses so video & other apps stay smooth'],
+                  ['auto', 'Auto', 'Balanced parallel workers (leaves 1 core free)'],
+                  ['max', 'Max', `Use all available CPU threads (up to ${getMaxSafeWorkerCount()}) for fastest review`],
+                ] as const
+              ).map(([mode, label, hint]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setCpuMode(mode)}
+                  disabled={analyzing}
+                  title={hint}
+                  className={`min-h-[38px] rounded-md px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50 ${
+                    cpuMode === mode
+                      ? mode === 'max'
+                        ? 'bg-amber-500/20 text-amber-300 shadow-xs'
+                        : mode === 'eco'
+                          ? 'bg-emerald-500/20 text-emerald-300 shadow-xs'
+                          : 'bg-surface-panel text-ink-primary shadow-xs'
+                      : 'text-ink-secondary hover:text-ink-primary'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
 
             <button
               type="button"
@@ -1857,13 +1877,14 @@ export function ReviewPage() {
                             : null;
                           const blackOppElo = gameDetail
                             ? (gameDetail.black.isBot ? botElo : gameDetail.black.rating)
-                            : null;
+                            : blackRating;
+                          const resStr = gameDetail?.result ?? parsed?.headers.Result;
                           const wRes =
-                            gameDetail?.result === '1-0'
+                            resStr === '1-0'
                               ? 1
-                              : gameDetail?.result === '0-1'
+                              : resStr === '0-1'
                                 ? 0
-                                : gameDetail?.result === '1/2-1/2'
+                                : resStr === '1/2-1/2'
                                   ? 0.5
                                   : null;
                           return estimatePerformanceElo(
@@ -1901,13 +1922,14 @@ export function ReviewPage() {
                             : null;
                           const whiteOppElo = gameDetail
                             ? (gameDetail.white.isBot ? botElo : gameDetail.white.rating)
-                            : null;
+                            : whiteRating;
+                          const resStr = gameDetail?.result ?? parsed?.headers.Result;
                           const bRes =
-                            gameDetail?.result === '0-1'
+                            resStr === '0-1'
                               ? 1
-                              : gameDetail?.result === '1-0'
+                              : resStr === '1-0'
                                 ? 0
-                                : gameDetail?.result === '1/2-1/2'
+                                : resStr === '1/2-1/2'
                                   ? 0.5
                                   : null;
                           return estimatePerformanceElo(

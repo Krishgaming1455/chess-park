@@ -128,6 +128,7 @@ function emptyColorSplit(): ColorSplitStats {
 }
 
 interface SavedMistakeBank {
+  ownerKey?: string;
   puzzles: MistakePuzzle[];
   solvedIds: string[];
   scannedFingerprints: string[];
@@ -276,6 +277,10 @@ function loadSavedMistakeBank(): SavedMistakeBank | null {
     const base = emptyScanTotals();
     const rawTotals = (parsed.totals ?? {}) as Partial<SavedScanTotals>;
     return {
+      ownerKey:
+        typeof parsed.ownerKey === 'string' && parsed.ownerKey.trim()
+          ? parsed.ownerKey.trim().toLowerCase()
+          : undefined,
       puzzles: Array.isArray(parsed.puzzles) ? parsed.puzzles : [],
       solvedIds: Array.isArray(parsed.solvedIds) ? parsed.solvedIds : [],
       scannedFingerprints: Array.isArray(parsed.scannedFingerprints)
@@ -301,6 +306,7 @@ function loadSavedMistakeBank(): SavedMistakeBank | null {
 function persistMistakeBank(bank: SavedMistakeBank): void {
   try {
     const trimmed: SavedMistakeBank = {
+      ...(bank.ownerKey ? { ownerKey: bank.ownerKey } : {}),
       puzzles: bank.puzzles.slice(0, MAX_SAVED_PUZZLES),
       solvedIds: bank.solvedIds.slice(-MAX_SAVED_PUZZLES),
       scannedFingerprints: bank.scannedFingerprints.slice(-MAX_SAVED_FINGERPRINTS),
@@ -429,6 +435,9 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
   const [totalsState, setTotalsState] = useState<SavedScanTotals>(
     () => initialBank?.totals ?? emptyScanTotals(),
   );
+  const [bankOwnerKey, setBankOwnerKey] = useState<string | undefined>(
+    () => initialBank?.ownerKey,
+  );
   const [communityCount, setCommunityCount] = useState<number | null>(null);
   const [communityLoading, setCommunityLoading] = useState(false);
   const [isViewingCommunity, setIsViewingCommunity] = useState(false);
@@ -455,16 +464,19 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
   scannedFingerprintsRef.current = scannedFingerprints;
   const totalsRef = useRef(totalsState);
   totalsRef.current = totalsState;
+  const bankOwnerKeyRef = useRef(bankOwnerKey);
+  bankOwnerKeyRef.current = bankOwnerKey;
 
   useEffect(() => {
     if (isViewingCommunity) return;
     persistMistakeBank({
+      ownerKey: bankOwnerKey,
       puzzles,
       solvedIds: Array.from(solvedIds),
       scannedFingerprints,
       totals: totalsState,
     });
-  }, [puzzles, solvedIds, scannedFingerprints, totalsState, isViewingCommunity]);
+  }, [bankOwnerKey, puzzles, solvedIds, scannedFingerprints, totalsState, isViewingCommunity]);
 
   useEffect(() => {
     api
@@ -557,6 +569,8 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
                   ? 'b'
                   : sideFilter,
           })),
+          undefined,
+          `${extSource}:${targetName}`,
         );
       }
     } catch (err) {
@@ -575,7 +589,8 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
       side: 'w' | 'b' | 'both';
       result?: string;
     }[],
-    existingController?: AbortController
+    existingController?: AbortController,
+    ownerKey?: string,
   ) => {
     if (items.length === 0) {
       setScanning(false);
@@ -615,17 +630,37 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
     let basePuzzles = puzzlesRef.current;
     let baseTotals = totalsRef.current;
     let knownPrints = new Set(scannedFingerprintsRef.current);
+    let currentOwnerKey = bankOwnerKeyRef.current;
     if (isViewingCommunity) {
       const saved = loadSavedMistakeBank();
       basePuzzles = saved?.puzzles ?? [];
       baseTotals = saved?.totals ?? emptyScanTotals();
       knownPrints = new Set(saved?.scannedFingerprints ?? []);
+      currentOwnerKey = saved?.ownerKey;
       setIsViewingCommunity(false);
       setSolvedIds(new Set(saved?.solvedIds ?? []));
       setPuzzles(basePuzzles);
       setTotalsState(baseTotals);
       setPhaseReport(buildPhaseReportFromTotals(baseTotals));
       setScannedFingerprints(Array.from(knownPrints));
+      setBankOwnerKey(currentOwnerKey);
+    }
+
+    // Automatically reset the bank when switching to a different player/source so accounts never mix
+    const nextOwnerKey = ownerKey?.trim().toLowerCase() || undefined;
+    if (nextOwnerKey && nextOwnerKey !== currentOwnerKey) {
+      basePuzzles = [];
+      baseTotals = emptyScanTotals();
+      knownPrints = new Set();
+      setBankOwnerKey(nextOwnerKey);
+      bankOwnerKeyRef.current = nextOwnerKey;
+      setSolvedIds(new Set());
+      setPuzzles([]);
+      setTotalsState(baseTotals);
+      setPhaseReport(null);
+      setPhaseFilter('all');
+      setPuzzleIdx(0);
+      setScannedFingerprints([]);
     }
 
     const itemsWithPrints = items.map((item) => ({
@@ -966,6 +1001,8 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
     if (scanning) return;
     const fresh = emptyScanTotals();
     setIsViewingCommunity(false);
+    setBankOwnerKey(undefined);
+    bankOwnerKeyRef.current = undefined;
     setPuzzles([]);
     setSolvedIds(new Set());
     setScannedFingerprints([]);
@@ -1054,14 +1091,18 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
           : g.black.username.toLowerCase() === targetName
             ? 'b'
             : sideFilter;
-      await scanInputs([
-        {
-          label: `${g.white.username} vs ${g.black.username}`,
-          input: detail.pgn || detail.moves.map((m) => m.uci),
-          result: g.result,
-          side,
-        },
-      ]);
+      await scanInputs(
+        [
+          {
+            label: `${g.white.username} vs ${g.black.username}`,
+            input: detail.pgn || detail.moves.map((m) => m.uci),
+            result: g.result,
+            side,
+          },
+        ],
+        undefined,
+        targetName ? `chesspark:${targetName}` : undefined,
+      );
     } catch (err) {
       setScanError(
         err instanceof ApiError ? err.message : 'Could not load game.'
@@ -1133,7 +1174,11 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
       }
       return;
     }
-    await scanInputs(items, controller);
+    await scanInputs(
+      items,
+      controller,
+      targetName ? `chesspark:${targetName}` : undefined,
+    );
   };
 
   const handleScanExternalGame = async (g: ExternalGameItem) => {
@@ -1144,14 +1189,18 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
         : g.black.toLowerCase() === targetName
           ? 'b'
           : sideFilter;
-    await scanInputs([
-      {
-        label: `${g.white} vs ${g.black}`,
-        input: g.pgn,
-        result: g.result,
-        side,
-      },
-    ]);
+    await scanInputs(
+      [
+        {
+          label: `${g.white} vs ${g.black}`,
+          input: g.pgn,
+          result: g.result,
+          side,
+        },
+      ],
+      undefined,
+      targetName ? `${extSource}:${targetName}` : undefined,
+    );
   };
 
   const handleScanAllExternal = async (orderOverride?: 'random' | 'latest') => {
@@ -1176,7 +1225,9 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
             : g.black.toLowerCase() === targetName
               ? 'b'
               : sideFilter,
-      }))
+      })),
+      undefined,
+      targetName ? `${extSource}:${targetName}` : undefined,
     );
   };
 
@@ -1191,13 +1242,17 @@ export function MistakeTrainer({ teacherVoice }: { teacherVoice: boolean }) {
       setScanError(err instanceof Error ? err.message : 'Invalid PGN.');
       return;
     }
-    await scanInputs([
-      {
-        label: 'Pasted PGN',
-        input: pgnText,
-        side: sideFilter,
-      },
-    ]);
+    await scanInputs(
+      [
+        {
+          label: 'Pasted PGN',
+          input: pgnText,
+          side: sideFilter,
+        },
+      ],
+      undefined,
+      'pgn:custom',
+    );
   };
 
   const phasePuzzleCounts = useMemo(() => {

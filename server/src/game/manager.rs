@@ -1402,9 +1402,14 @@ impl RealtimeState {
                 .await
                 .map_err(|_| (WsErrorCode::NotFound, "Game not found".to_string()))?;
             if detail.opponent_type == "bot" && !detail.is_shared {
-                let is_participant = detail.white.id.as_deref() == Some(user_id)
-                    || detail.black.id.as_deref() == Some(user_id);
-                if !is_participant {
+                let can_view = can_view_unshared_bot_game(
+                    &self.pool,
+                    Some(user_id),
+                    detail.white.id.as_deref(),
+                    detail.black.id.as_deref(),
+                )
+                .await;
+                if !can_view {
                     detail.anonymize_bot_player();
                 }
             }
@@ -2497,6 +2502,45 @@ async fn load_recent_chat_messages(
             created_at: r.created_at,
         })
         .collect())
+}
+
+pub async fn are_accepted_friends(pool: &SqlitePool, user_a: &str, user_b: &str) -> bool {
+    if user_a == user_b {
+        return true;
+    }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM friendships
+         WHERE status = 'accepted'
+           AND ((requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?))
+         LIMIT 1",
+    )
+    .bind(user_a)
+    .bind(user_b)
+    .bind(user_b)
+    .bind(user_a)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+pub async fn can_view_unshared_bot_game(
+    pool: &SqlitePool,
+    caller_id: Option<&str>,
+    white_id: Option<&str>,
+    black_id: Option<&str>,
+) -> bool {
+    let Some(uid) = caller_id else {
+        return false;
+    };
+    if white_id == Some(uid) || black_id == Some(uid) {
+        return true;
+    }
+    if let Some(owner_id) = white_id.or(black_id) {
+        return are_accepted_friends(pool, uid, owner_id).await;
+    }
+    false
 }
 
 fn detail_to_live_state(
